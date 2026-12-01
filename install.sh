@@ -273,6 +273,7 @@ main() {
   link_file "$DOTFILES/.agents" "$HOME/.agents"
   link_entries "$DOTFILES/.agents/skills" "$HOME/.claude/skills"
   link_entries "$DOTFILES/.agents/commands" "$HOME/.claude/commands"
+  link_entries "$DOTFILES/.agents/skills" "$HOME/.gemini/config/skills"
   link_file "$DOTFILES/config/ghostty/config" "$HOME/.config/ghostty/config"
   link_file "$DOTFILES/config/nvim" "$HOME/.config/nvim"
 
