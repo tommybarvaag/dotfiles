@@ -1,0 +1,33 @@
+/// The entries directly inside a Turbo cache that `--age` selects.
+///
+/// Measuring and removing both choose entries through here, so what was reported and what is
+/// deleted follow one rule. It is the one `find <cache> -mindepth 1 -maxdepth 1 -not -newermt
+/// <cutoff>` follows, applied in process.
+namespace reclaim_disk
+
+/// A cache whose entries could not be listed, as `find` words it.
+pub struct CacheUnreadable { pub cause: str }
+
+/// The path of every entry directly inside `cache`. Something that is not a directory has none,
+/// so a symlink put in a cache's place is never listed through.
+pub fn list_cache_entries(cache: str) -> Vec<str> needs { std.os.Libc } fails { CacheUnreadable } {
+    try {
+        if !(std.sys.stat_meta(std.os.lstat(cache)?).kind is .Dir) { return [] }
+        let listing = std.os.list_dir_lossless(cache)?
+        if !listing.invalid.is_empty() { fail CacheUnreadable { cause: "find: $cache: holds a name that is not valid UTF-8" } }
+        [std.path.join(cache, entry.name) for entry in listing.entries]
+    } catch {
+        std.os.Errno { code } => fail CacheUnreadable { cause: "find: $cache: ${(std.os.Errno { code }).message()}" },
+        failure => fail failure,
+    }
+}
+
+/// What `entry` is, when it is stale right now. Its own time counts and not a symlink target's,
+/// and an entry that is gone is not stale.
+pub fn stat_if_stale(entry: str, cutoff: Cutoff) -> Option<std.sys.CStat> needs { std.os.Libc } fails { std.os.Errno } {
+    let stat = try { std.os.lstat(entry)? } catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return .None,
+        failure => fail failure,
+    }
+    if cutoff.is_stale(std.sys.stat_meta(stat).modified) { .Some(stat) } else { .None }
+}

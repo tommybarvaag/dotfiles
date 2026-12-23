@@ -1,0 +1,41 @@
+namespace reclaim_disk
+
+/// 2026-03-01T12:00:00.500Z.
+priv const RUN_START: std.time.Timestamp = std.time.Timestamp { ns: 1_772_366_400_500_000_000 }
+
+test "an age resolves to an instant exactly that long ago" {
+    assert held(Cutoff.days_before(RUN_START, 30))?.render() == "2026-01-30 12:00:00 +0000"
+    assert held(Cutoff.hours_before(RUN_START, 1))?.render() == "2026-03-01 11:00:00 +0000"
+    assert Cutoff.days_before(RUN_START, 2) == Cutoff.hours_before(RUN_START, 48)
+}
+
+test "an age outside its bounds resolves to nothing" {
+    assert Cutoff.days_before(RUN_START, 0).is_none()
+    assert Cutoff.days_before(RUN_START, 1).is_some()
+    assert Cutoff.days_before(RUN_START, MAX_AGE_DAYS).is_some()
+    assert Cutoff.days_before(RUN_START, MAX_AGE_DAYS + 1).is_none()
+    assert Cutoff.hours_before(RUN_START, 0).is_none()
+    assert Cutoff.hours_before(RUN_START, 1).is_some()
+    assert Cutoff.hours_before(RUN_START, MAX_AGE_HOURS).is_some()
+    assert Cutoff.hours_before(RUN_START, MAX_AGE_HOURS + 1).is_none()
+}
+
+test "a cache entry is stale up to the end of the printed second, and a Vitest write must come before the instant" {
+    let cutoff = held(Cutoff.hours_before(RUN_START, 1))?
+    // Nanoseconds from the cutoff, then whether an entry is stale, then whether a write is old.
+    let cases: Vec<(i64, bool, bool)> = [
+        (-1_000_000_000, true, true), (-1, true, true), (0, true, false),
+        (499_999_999, true, false), (500_000_000, false, false), (1_000_000_000, false, false),
+    ]
+    for (offset, stale, old) in cases {
+        let at = std.time.Timestamp { ns: RUN_START.ns - 3_600_000_000_000 + offset }
+        assert cutoff.is_stale(at) == stale
+        assert cutoff.is_after(at) == old
+    }
+}
+
+test "an instant prints in UTC to the millisecond on both sides of 1970" {
+    assert iso_millis(RUN_START) == "2026-03-01T12:00:00.500Z"
+    assert iso_millis(std.time.Timestamp { ns: 1_000_000 }) == "1970-01-01T00:00:00.001Z"
+    assert iso_millis(std.time.Timestamp { ns: -1_000_000 }) == "1969-12-31T23:59:59.999Z"
+}

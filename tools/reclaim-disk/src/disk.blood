@@ -1,0 +1,116 @@
+/// The disk as the application sees it, in two services.
+///
+/// [[Inventory]] only reads. [[Mutator]] changes things. [[survey]] does not name it in its
+/// `needs`, so a survey that called it would not compile.
+///
+/// The compiler does not check that [[Inventory]] only reads. The live one holds `std.os.Libc`,
+/// which could delete, so that rests on review and on the test that a survey changes nothing.
+namespace reclaim_disk
+
+/// A kind of thing the tool searches for.
+@derive(Copy, Eq)
+pub enum Category { TurboCaches, Worktrees, VitestTemp }
+
+/// What a search found below its roots.
+pub struct Found {
+    /// The physical path of each match.
+    pub matches: Vec<str>
+    /// Each directory that could not be listed.
+    pub skipped: Vec<Unexamined>
+}
+
+/// A search root that exists but could not be searched, which ends the run.
+pub struct ScanFailed {
+    /// The root as the caller spelled it.
+    pub root: str
+    pub category: Category
+    pub cause: str
+}
+
+/// The volume's free space could not be read.
+pub struct FreeSpaceUnknown {
+    pub volume: str
+    pub cause: str
+}
+
+/// Why one directory could not be examined.
+pub enum ExaminationFailure {
+    NotMeasured { cause: str }
+    NotInspected { cause: str }
+    /// It is not a linked worktree but `what`.
+    NotAWorktree { what: str }
+    NotRead { cause: str }
+}
+
+/// Read-only questions about the disk.
+pub service Inventory {
+    /// Everything of `category` below `roots`, which may overlap. A root that does not exist
+    /// holds nothing.
+    fn find(category: Category, roots: Vec<str>) -> Found fails { ScanFailed };
+    /// Where Vitest's temp directories can be on this machine.
+    fn default_temp_roots() -> Vec<str>;
+    /// The disk space everything at `path` occupies.
+    fn size_of(path: str) -> Kilobytes fails { ExaminationFailure };
+    /// The disk space the stale entries directly inside `cache` occupy.
+    fn size_of_stale_entries(cache: str, cutoff: Cutoff) -> Kilobytes fails { ExaminationFailure };
+    /// Shows that `path` is the root of a linked worktree, and reads what it holds.
+    fn inspect_worktree(path: str) -> Inspection fails { ExaminationFailure };
+    /// Reads the Vitest candidate at `path` without following a symlink.
+    fn inspect_vitest_temp(path: str) -> VitestInspection fails { ExaminationFailure };
+    /// The free space of the volume that holds user data.
+    fn free_space() -> Kilobytes fails { FreeSpaceUnknown };
+}
+
+/// Files that could not be archived, or could not be shown to be in the archive.
+pub struct ArchiveFailed {
+    pub destination: str
+    pub cause: str
+}
+
+/// A removal that stopped. What it had already unlinked is gone.
+pub struct RemoveFailed { pub cause: str }
+
+/// Stale worktree registrations that could not be dropped.
+pub struct PruneFailed { pub cause: str }
+
+/// Changes to the disk.
+pub service Mutator {
+    /// Archives `files` of `worktree` and answers the archive's path, once every file has been
+    /// read back from it: the caller deletes the only other copy next.
+    fn archive(worktree: str, files: Paths) -> str fails { ArchiveFailed };
+    /// Removes everything at `path` without following a symlink. Nothing there is success.
+    fn remove(path: str) fails { RemoveFailed };
+    /// Removes the entries directly inside `cache` that are stale at the moment each is reached.
+    fn remove_stale_entries(cache: str, cutoff: Cutoff) fails { RemoveFailed };
+    /// Drops the registrations of `repository`'s worktrees that no longer exist.
+    fn prune_worktrees(repository: str) fails { PruneFailed };
+}
+
+/// What `category` is called in progress and failures.
+pub fn Category.name(category: Category) -> str {
+    match category {
+        .TurboCaches => "build caches",
+        .Worktrees => "agent worktrees",
+        .VitestTemp => "Vitest temp dirs",
+    }
+}
+
+/// `failure` in one line.
+pub fn ScanFailed.render(failure: ScanFailed) -> str {
+    "could not scan ${failure.root} looking for ${failure.category.name()}: ${failure.cause}"
+}
+
+/// `failure` in one line.
+pub fn FreeSpaceUnknown.render(failure: FreeSpaceUnknown) -> str {
+    "could not measure ${failure.volume}: ${failure.cause}"
+}
+
+/// `failure` as a clause about a path the report has already printed.
+pub fn ExaminationFailure.reason(failure: ExaminationFailure) -> str {
+    match failure {
+        .NotMeasured(cause) => "could not be measured: $cause",
+        .NotInspected(cause) => "could not be inspected: $cause",
+        .NotAWorktree(what) => "not a linked worktree: $what",
+        .NotRead(cause) => "could not be read: $cause",
+    }
+}

@@ -1,0 +1,121 @@
+/// The live, mutating view of this machine.
+namespace reclaim_disk
+
+/// Changes the disk, writing archives beneath `archive_root`. Where they go is supplied, so a
+/// test can run the real deletions and leave the home directory alone.
+pub layer Mutator.Live(move archive_root: str): Mutator needs { std.sys.Clock, std.sys.Process, std.os.Libc } {
+    fn archive(worktree: str, files: Paths) -> str fails { ArchiveFailed } { archive_files(archive_root, worktree, files)? }
+    fn remove(path: str) fails { RemoveFailed } {
+        try { std.os.remove_all(path)? } catch {
+            error => fail RemoveFailed { cause: describe_os_error(error, "rm", path) },
+        }
+    }
+    fn remove_stale_entries(cache: str, cutoff: Cutoff) fails { RemoveFailed } { remove_stale(cache, cutoff)? }
+    fn prune_worktrees(repository: str) fails { PruneFailed } {
+        try { let _ = run_command("git", ["-C", repository.clone(), "worktree", "prune"])? } catch {
+            CommandFailed { reason } => fail PruneFailed { cause: reason },
+        }
+    }
+}
+
+/// Removes the entries inside `cache` that are stale when their turn comes. One that cannot be
+/// removed does not stop the ones after it, as it would not stop `find`.
+priv fn remove_stale(cache: str, cutoff: Cutoff) needs { std.os.Libc } fails { RemoveFailed } {
+    let entries = try { list_cache_entries(cache)? } catch { CacheUnreadable { cause } => fail RemoveFailed { cause } }
+    let complaints: Vec<str> = []
+    for entry in entries {
+        try {
+            if stat_if_stale(entry, cutoff)? is .Some(_) { std.os.remove_all(entry)? }
+        } catch {
+            error => complaints.push("rm: $entry: ${error.message()}"),
+        }
+    }
+    if !complaints.is_empty() { fail RemoveFailed { cause: std.text.join(complaints, "\n") } }
+}
+
+/// Archives `files` of `worktree` below `archive_root` and accounts for every one of them.
+priv fn archive_files(archive_root: str, worktree: str, files: Paths) -> str needs { std.sys.Clock, std.sys.Process, std.os.Libc } fails { ArchiveFailed } {
+    let destination = std.path.join(archive_root, archive_name(worktree, std.sys.Clock.wall()))
+    try {
+        std.os.mkdir_all(archive_root)?
+        // On standard input and not as arguments: `tar` reads an argument starting with `@` as
+        // the name of an archive to copy from, so a file called `@notes.tar` would be skipped
+        // and `tar` would still exit 0.
+        let names = std.bytes.Bytes.new()
+        for file in files.view_of() {
+            names.push_str(file)
+            names.push_byte(0)
+        }
+        run_command_with_input("tar", ["-czf", destination.clone(), "-C", worktree.clone(), "--null", "-T", "-"], names.view_of())?
+        // `tar` exiting 0 does not say it archived anything, so read the names back.
+        let listing = run_command("tar", ["-tzf", destination.clone()])?
+        let missing = missing_from_archive(files.view_of(), lines_of(std.sys.decode_utf8_lossy(listing))) { name => file_identity(std.path.join(worktree, name)) }
+        if !missing.is_empty() {
+            fail ArchiveFailed { destination: destination.clone(), cause: "archive is missing ${std.text.join(missing, ", ")}" }
+        }
+        destination
+    } catch {
+        CommandFailed { reason } => fail ArchiveFailed { destination, cause: reason },
+        std.os.Errno { code } => fail ArchiveFailed { destination, cause: describe_os_error(std.os.Errno { code }, "mkdir", archive_root) },
+        failure => fail failure,
+    }
+}
+
+/// The archive's file name: the worktree's path with `_` for `/`, then the instant.
+pub fn archive_name(worktree: str, at: std.time.Timestamp) -> str {
+    let start = worktree.skip_bytes(0) { c => c == '/' }
+    let label = worktree[start..].clone().replace("/", "_")
+    let stamp = iso_millis(at).replace(":", "-").replace(".", "-")
+    "$label-$stamp.tar.gz"
+}
+
+/// Which file a path names, whatever its spelling.
+@derive(Copy, Eq, Hash)
+pub struct FileIdentity {
+    pub device: u64
+    pub inode: u64
+}
+
+/// The file at `path` itself, or `None` when nothing is there.
+priv fn file_identity(path: str) -> Option<FileIdentity> needs { std.os.Libc } {
+    let stat = try { std.os.lstat(path)? } catch { std.os.Errno { .. } => return .None }
+    .Some(FileIdentity { device: std.sys.stat_dev(stat), inode: std.sys.stat_ino(stat) })
+}
+
+/// Which of `files` an archive listing the names `listed` does not hold.
+///
+/// `tar` stores `å` in another Unicode form than git reports it in, so a non-ASCII name missing
+/// under its own spelling is looked for among the names nothing asked for: one of those counts
+/// when `identify` says it is the same file on disk. Each listed name accounts for one file only, so
+/// two hard links to one file still take two names. A name `tar` had to escape, such as one
+/// holding a newline, is missing, and the worktree is kept.
+pub fn missing_from_archive(files: [str], listed: Vec<str>, identify: str -> Option<FileIdentity>) -> Vec<str> {
+    let spare: Set<str> = Set.new()
+    for name in listed {
+        let _ = spare.insert(name.clone())
+    }
+    let unmatched = [file.clone() for file in files if !spare.remove(file)]
+    if unmatched.is_empty() { return [] }
+    // How many spare names each file on disk has, a trailing `/` told apart. Read once up front,
+    // because asking per pair of names would be quadratic in system calls.
+    let aliases: Map<(FileIdentity, bool), u64> = Map.new()
+    for name in spare.items_view() {
+        if !std.bytes.is_ascii(name) && identify(name) is .Some(identity) {
+            let alias = (identity, name.ends_with("/"))
+            aliases.insert(alias, (aliases.get_cloned(alias) ?? 0) + 1)
+        }
+    }
+    let missing: Vec<str> = []
+    for file in unmatched {
+        if !std.bytes.is_ascii(file) && identify(file) is .Some(identity) {
+            let alias = (identity, file.ends_with("/"))
+            let left = aliases.get_cloned(alias) ?? 0
+            if left > 0 {
+                aliases.insert(alias, left - 1)
+                continue
+            }
+        }
+        missing.push(file.clone())
+    }
+    missing
+}

@@ -1,0 +1,14 @@
+namespace reclaim_disk
+
+test "only a lone y confirms" {
+    let cases: Vec<(str, Keypress)> = [
+        ("y", .Yes), ("Y", .Yes),
+        ("n", .No), ("N", .No), ("\r", .No), ("\n", .No),
+        ("\u{3}", .Quit), ("\u{4}", .Quit), ("y\u{3}", .Quit),
+        ("t", .Other), ("f", .Other), (" ", .Other), ("", .Other),
+        ("yes", .Other), ("\u{1b}y", .Other), ("\u{1b}[A", .Other), ("y\n", .Other),
+    ]
+    for (typed, meaning) in cases {
+        assert Keypress.parse(std.bytes.of_str(typed)) == meaning
+    }
+}

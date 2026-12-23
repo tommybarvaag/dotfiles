@@ -1,0 +1,46 @@
+/// A size on disk in whole kilobytes, the unit `du -k` and `df -k` count in.
+namespace reclaim_disk
+
+/// A size on disk in whole kilobytes.
+@derive(Copy, Eq, Ord, Show)
+pub struct Kilobytes { pub count: u64 }
+
+priv const KB_PER_MB: u64 = 1024
+priv const KB_PER_GB: u64 = 1_048_576
+
+/// The kilobytes `bytes` of disk usage occupy, rounded up as `du -k` rounds.
+pub fn Kilobytes.from_bytes(bytes: u64) -> Kilobytes {
+    Kilobytes { count: bytes / 1024 + (if bytes % 1024 == 0 { 0u64 } else { 1u64 }) }
+}
+
+/// The combined size of `sizes`.
+pub fn Kilobytes.sum(sizes: Vec<Kilobytes>) -> Kilobytes {
+    let total: u64 = 0
+    for size in sizes {
+        total += size.count
+    }
+    Kilobytes { count: total }
+}
+
+/// How far free space grew from `before` to `after`: nothing when other processes used more
+/// than the run freed.
+pub fn Kilobytes.growth(after: Kilobytes, before: Kilobytes) -> Kilobytes {
+    Kilobytes { count: after.count.saturating_sub(before.count) }
+}
+
+/// `size` in the largest unit that keeps it at one or more: `296 KB`, `1.5 MB`, `12.0 GB`.
+pub fn Kilobytes.render(size: Kilobytes) -> str {
+    if size.count >= KB_PER_GB {
+        "${tenths(size.count, KB_PER_GB)} GB"
+    } else if size.count >= KB_PER_MB {
+        "${tenths(size.count, KB_PER_MB)} MB"
+    } else {
+        "${size.count} KB"
+    }
+}
+
+/// `count / unit` to one decimal, halves rounded up.
+priv fn tenths(count: u64, unit: u64) -> str {
+    let scaled = (count % unit * 10 + unit / 2) / unit
+    "${count / unit + scaled / 10}.${scaled % 10}"
+}

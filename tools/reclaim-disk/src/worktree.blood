@@ -1,0 +1,98 @@
+/// What the working tree of an agent worktree holds, read from `git status`.
+///
+/// This is the safety core of the tool. A state is one of four things, and [[WorktreeFate.of]]
+/// covers all four, so nothing can act on a worktree without having been told which it is.
+///
+/// Four, not three: a path git was told to ignore is still a path git never recorded. Agent setup
+/// scripts write `.env` and `.claude/settings.local.json` into a checkout, and both are ignored
+/// by design, so calling such a worktree clean would delete the only copy of them.
+namespace reclaim_disk
+
+/// What `git status --porcelain -z --ignored=matching` proves about a worktree.
+@derive(Eq)
+pub enum WorktreeState {
+    /// Git recorded everything in it.
+    Clean
+    /// It holds only paths an ignore rule matches. Some a build recreates and some are the only
+    /// copy, so the plan decides.
+    IgnoredOnly { ignored: Paths }
+    /// It holds files git never recorded, and possibly ignored paths beside them.
+    Untracked { files: Paths, ignored: Vec<str> }
+    /// It holds changes to committed files: `records` describes each one.
+    TrackedDirty { records: Paths }
+}
+
+/// Paths relative to a worktree, at least one. A directory ends in `/`.
+@derive(Eq)
+pub struct Paths { priv items: Vec<str> }
+
+/// `items` when it holds anything.
+pub fn Paths.from_vec(move items: Vec<str>) -> Option<Paths> {
+    if items.is_empty() { .None } else { .Some(Paths { items: move items }) }
+}
+
+/// The paths, in the order git printed them.
+pub fn Paths.view_of(paths: view Paths) -> [str] from { paths } { paths.items.view_of() }
+
+/// How many paths there are: never zero.
+pub fn Paths.len(paths: Paths) -> u64 { paths.items.len() }
+
+/// A worktree git recognises, and what it holds.
+pub struct Inspection {
+    /// The working directory of the repository that owns the worktree.
+    pub repository: str
+    /// What git says the worktree holds.
+    pub state: WorktreeState
+}
+
+/// Classifies a worktree from the NUL-separated records of
+/// `git status --porcelain -z --ignored=matching`.
+///
+/// `-z` is what makes the records usable: without it git quotes any path holding a space, a
+/// quote or a non-ASCII byte, and `tar` cannot find a file by its quoted name.
+pub fn WorktreeState.classify(records: Vec<str>) -> WorktreeState {
+    let untracked: Vec<str> = []
+    let ignored: Vec<str> = []
+    let tracked: Vec<str> = []
+    let is_origin = false
+    for record in records {
+        if is_origin {
+            // A rename or copy names its origin in a record of its own with no status in front,
+            // so a file once called `?? x` must not be read as an untracked `x`.
+            is_origin = false
+        } else if record.starts_with("?? ") {
+            untracked.push(record[3..].clone())
+        } else if record.starts_with("!! ") {
+            ignored.push(record[3..].clone())
+        } else if !record.is_empty() {
+            is_origin = names_origin(record)
+            tracked.push(record.clone())
+        }
+    }
+    if Paths.from_vec(move tracked) is .Some(changes) { return .TrackedDirty(changes) }
+    if Paths.from_vec(move untracked) is .Some(files) { return .Untracked { files, ignored: move ignored } }
+    if Paths.from_vec(move ignored) is .Some(ignored) { return .IgnoredOnly(ignored) }
+    .Clean
+}
+
+/// Whether `record` is a rename or a copy in either status column.
+priv fn names_origin(record: str) -> bool {
+    for at in 0..std.num.min(record.len(), 2) {
+        if record.byte(at) == 'R' || record.byte(at) == 'C' { return true }
+    }
+    false
+}
+
+/// `state` in one phrase for the report. Ignored paths are counted out loud, so nobody confirms
+/// deleting a worktree with a `.env` in it on the word "clean".
+pub fn WorktreeState.describe(state: WorktreeState) -> str {
+    match state {
+        .Clean => "clean",
+        .IgnoredOnly(ignored) => "${ignored.len()} ignored path(s)",
+        .Untracked { files, ignored } => {
+            let alongside = if ignored.is_empty() { "" } else { ", ${ignored.len()} ignored path(s)" }
+            "${files.len()} untracked file(s)$alongside"
+        }
+        .TrackedDirty(records) => "${records.len()} modified tracked file(s)",
+    }
+}

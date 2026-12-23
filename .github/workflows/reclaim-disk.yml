@@ -21,7 +21,7 @@ concurrency:
 jobs:
   check:
     # macOS only: the tool reads `getconf DARWIN_USER_TEMP_DIR` and
-    # /System/Volumes/Data, and its tests drive real git, tar, du and find.
+    # /System/Volumes/Data, and its tests drive real git, tar and du.
     runs-on: macos-latest
     timeout-minutes: 15
     defaults:
@@ -29,8 +29,14 @@ jobs:
         working-directory: tools/reclaim-disk
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
         with:
-          bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
-      - run: bun run check
+          working-directory: tools/reclaim-disk
+      - run: blood pkg fetch
+      # No format check: `blood fmt` is not implemented in 0.0.19. `src` keeps `check` and `lint`
+      # to this package, because the `bdu` dependency has an entry point they reject.
+      - run: blood check src
+      - run: blood lint src
+      - run: blood test
+      - run: blood build --release -o "$RUNNER_TEMP/reclaim-disk"
+      - run: '"$RUNNER_TEMP/reclaim-disk" --version'

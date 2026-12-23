@@ -1,0 +1,176 @@
+/// The directory walk behind every search.
+///
+/// Roots are resolved to physical paths and de-duplicated here and nowhere else, so two
+/// spellings of one cache are one target, and a cache can be recognised as being inside a
+/// worktree. Symlinks are not followed, so no cycle guard is needed.
+namespace reclaim_disk
+
+/// How many directories one worker lists before it takes more.
+priv const LISTING_BATCH: u64 = 4
+
+/// A directory the walk reached, and what listing it led to.
+priv struct Visited {
+    priv path: str
+    /// What it led to, in the order the disk listed it.
+    priv leads: Vec<Lead>
+}
+
+/// Something one directory led to.
+priv enum Lead {
+    Match { path: str }
+    Skipped { directory: Unexamined }
+    /// The visited directory at `index`.
+    Below { index: u64 }
+}
+
+/// Everything already reported, so a root inside another root reports nothing twice.
+priv struct Reported {
+    priv matches: Set<str>
+    priv skipped: Set<str>
+}
+
+/// Finds everything of `category` below `roots`.
+///
+/// A root that does not exist holds nothing, because every root has a default and a machine may
+/// never have made one. A root that cannot be read fails the search. A directory below one that
+/// is gone or may not be read is reported under `skipped`; any other error there, such as
+/// running out of file descriptors or a failing disk, fails the search too.
+pub fn search(category: Category, roots: Vec<str>) -> Found needs { Progress, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { ScanFailed } {
+    let physical: Vec<(str, str)> = []
+    for root in roots {
+        let at = try { physical_path(root)? } catch {
+            error => {
+                if is_absent(error) { continue }
+                fail ScanFailed { root: root.clone(), category, cause: describe_os_error(error, "realpath", root) }
+            }
+        }
+        if !physical.any({ known => known.1 == at }) { physical.push((root.clone(), move at)) }
+    }
+    Progress.scanning(category, [root.1.clone() for root in physical])
+    let reported = Reported { matches: Set.new(), skipped: Set.new() }
+    let found = Found { matches: [], skipped: [] }
+    // One root after another, so a nested root meets what the root around it already reported.
+    for (spelled, at) in physical {
+        let visited = walk_root(category, spelled, at, mut reported)?
+        collect(visited, 0, mut found)
+    }
+    found
+}
+
+/// Visits everything below `root`, one level at a time with the directories of a level listed in
+/// parallel.
+priv fn walk_root(category: Category, spelled: str, root: str, mut reported: Reported) -> Vec<Visited> needs { Progress, std.os.Libc, std.tasks.Tasks } fails { ScanFailed } {
+    let visited: Vec<Visited> = [Visited { path: root.clone(), leads: [] }]
+    // Where the current level starts in `visited`, and how far below the root it is.
+    let first: u64 = 0
+    let depth: u64 = 0
+    while first < visited.len() {
+        let paths = [directory.path.clone() for directory in visited.view_of()[first..]]
+        let listings = std.tasks.par_map_dynamic(paths, LISTING_BATCH) { path => try list_directories(path) }
+        for at in 0..paths.len() {
+            let path = paths[at]
+            match listings[at] {
+                .Ok(names) => {
+                    for name in names {
+                        let below = std.path.join(path, name)
+                        if category.matches(name, path, depth + 1) {
+                            if reported.matches.insert(below.clone()) {
+                                Progress.found(below)
+                                visited[first + at].leads.push(.Match(move below))
+                            }
+                        } else if category.descends_into(name, depth + 1) {
+                            visited[first + at].leads.push(.Below(visited.len()))
+                            visited.push(Visited { path: move below, leads: [] })
+                        }
+                    }
+                }
+                .Err(error) => {
+                    let cause = describe_os_error(error, "scandir", path)
+                    if depth == 0 {
+                        if is_absent(error) { return [] }
+                        fail ScanFailed { root: spelled.clone(), category, cause }
+                    }
+                    // `EMFILE`, `EIO`: nothing about such a scan can be trusted.
+                    if !is_absent(error) && !is_denied(error) {
+                        fail ScanFailed { root: spelled.clone(), category, cause: "$path: $cause" }
+                    }
+                    if reported.skipped.insert(path.clone()) {
+                        visited[first + at].leads.push(.Skipped(Unexamined { path: path.clone(), reason: "could not be listed: $cause" }))
+                    }
+                }
+            }
+        }
+        first += paths.len()
+        depth += 1
+    }
+    visited
+}
+
+/// Appends what `visited[index]` led to, depth first, so results come in the order a walk that
+/// lists one directory at a time would find them.
+priv fn collect(visited: Vec<Visited>, index: u64, mut found: Found) {
+    if index >= visited.len() { return }
+    for lead in visited[index].leads {
+        match lead {
+            .Match(path) => found.matches.push(path.clone()),
+            .Skipped(directory) => found.skipped.push(directory.clone()),
+            .Below(child) => collect(visited, child, mut found),
+        }
+    }
+}
+
+/// Whether the directory `name` inside `parent`, `depth` levels below a root, is a result.
+priv fn Category.matches(category: Category, name: str, parent: str, depth: u64) -> bool {
+    match category {
+        // The cache itself and not the `.turbo` around it, which also holds things worth keeping.
+        .TurboCaches => name == "cache" && base_name(parent) == ".turbo",
+        // `<root>/<repository>/<worktree>`. Depth bounds the search and proves nothing.
+        .Worktrees => depth == 2,
+        .VitestTemp => is_vitest_candidate_name(name),
+    }
+}
+
+/// Whether the walk lists the directory `name`, `depth` levels below a root. A dependency tree
+/// holds hundreds of thousands of directories and no cache this tool owns, and a git database
+/// holds none either.
+priv fn Category.descends_into(category: Category, name: str, depth: u64) -> bool {
+    let within = match category {
+        .TurboCaches => true,
+        .Worktrees => depth < 2,
+        .VitestTemp => false,
+    }
+    within && name != "node_modules" && name != ".git"
+}
+
+/// The names of the directories directly inside `path`, in the order the disk lists them. A name
+/// that is not UTF-8 is left out, and so never deleted; APFS refuses to create one.
+priv fn list_directories(path: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    let listing = std.os.list_dir_lossless(path)?
+    [entry.name.clone() for entry in listing.entries if entry.kind is .Dir]
+}
+
+/// `path` with every symlink taken out, in the spelling the disk stores.
+///
+/// The kernel's own answer comes first, because a case-insensitive volume accepts `~/SRC` for
+/// `~/src` and git reports only the second. It needs a directory this process can open; for
+/// anything else resolving the symlinks has to do.
+pub fn physical_path(path: str) -> str needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    if std.sys.pal_watch_darwin_canonical(path) is .Some(canonical) { return canonical }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { kind, .. } => fail errno_of(kind) }
+    let _ = std.os.lstat(resolved)?
+    resolved
+}
+
+/// The code behind `kind`, for the kinds resolving a path can fail with.
+priv fn errno_of(kind: std.sys.IoKind) -> std.os.Errno {
+    match kind {
+        .NotFound => std.os.Errno { code: std.os.ENOENT },
+        .NotDir => std.os.Errno { code: std.os.ENOTDIR },
+        .Denied => std.os.Errno { code: std.os.EACCES },
+        .Other(code) => std.os.Errno { code },
+        _ => std.os.Errno { code: std.os.EIO },
+    }
+}
+
+/// The last component of `path`.
+pub fn base_name(path: str) -> str { std.path.file_name(path) ?? "" }

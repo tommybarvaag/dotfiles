@@ -1,0 +1,13 @@
+/// Reclaims disk space from build caches, agent worktrees and leaked Vitest temp directories.
+Package {
+    name: "reclaim-disk"
+    entry: "reclaim_disk.main"
+    toolchain: "0.0.19"
+    deps: [
+        Dep { name: "bdu", source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.19", path: "apps/bdu" }, caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "walk", source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.19", path: "pkg/walk" }, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    grants: [Grant { via: ["bdu", "terminal"], caps: [.Env, .Tty], allow_ffi: true }]
+    // No C symbol of its own: `std.os.Libc`, which the disk layers provide, is an FFI layer.
+    ffi: Ffi {}
+}

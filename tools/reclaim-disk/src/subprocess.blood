@@ -1,0 +1,54 @@
+/// Running `git`, `tar`, `df` and `getconf`.
+///
+/// Arguments go in as a list and never through a shell, so no path needs quoting. A command
+/// that did not succeed yields a reason and no output, so a caller cannot mistake a failure for
+/// an empty answer.
+namespace reclaim_disk
+
+/// Why a command did not succeed: its own words when it said anything.
+pub struct CommandFailed { pub reason: str }
+
+/// Runs `program` to completion and answers what it wrote to standard output, byte for byte.
+pub fn run_command(program: str, move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { CommandFailed } {
+    let command = std.sys.command(program)
+    command.args = move args
+    let output = try { std.sys.run_bytes(command, 0)? } catch { std.sys.IoError { kind, .. } => fail not_started(program, kind) }
+    if output.spawn is .Some(error) { fail not_started(program, error.kind) }
+    // A cut-off answer is a wrong one: a `git status` missing its end reads as a cleaner worktree.
+    if output.truncated { fail CommandFailed { reason: "$program printed more than this tool can read" } }
+    if output.status != .Code(0) { fail exited(program, output.status, std.sys.decode_utf8_lossy(output.stderr)) }
+    move output.stdout
+}
+
+/// Runs `program` with `input` on its standard input.
+pub fn run_command_with_input(program: str, move args: Vec<str>, input: [u8]) needs { std.sys.Process } fails { CommandFailed } {
+    let command = std.sys.command(program)
+    command.args = move args
+    let output = try {
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+        // A command that stops reading early says why on standard error, so its exit is what counts.
+        let written = try child.write_all(input)
+        let output = std.sys.IoChild.close(move child)?
+        if output.status == .Code(0) { written? }
+        output
+    } catch { std.sys.IoError { kind, .. } => fail not_started(program, kind) }
+    if output.status != .Code(0) { fail exited(program, output.status, output.stderr) }
+}
+
+priv fn not_started(program: str, kind: std.sys.IoKind) -> CommandFailed {
+    match kind {
+        .NotFound => CommandFailed { reason: "Executable not found in $$PATH: \"$program\"" },
+        .Other(code) => CommandFailed { reason: "$program could not be run: ${(std.os.Errno { code }).message()}" },
+        _ => CommandFailed { reason: "$program could not be run" },
+    }
+}
+
+priv fn exited(program: str, status: std.sys.Exit, stderr: str) -> CommandFailed {
+    let said = stderr.trim()
+    if !said.is_empty() { return CommandFailed { reason: said } }
+    match status {
+        .Code(code) => CommandFailed { reason: "$program exited $code" },
+        .Signal(number) => CommandFailed { reason: "$program was killed by signal $number" },
+        .Unknown => CommandFailed { reason: "$program ended without an exit status" },
+    }
+}

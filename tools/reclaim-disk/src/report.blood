@@ -1,0 +1,112 @@
+/// The report's wording and layout. Everything here answers text and prints nothing.
+namespace reclaim_disk
+
+/// Whether a run only reports or acts on what it reports.
+@derive(Copy, Eq)
+pub enum Run { DryRun, Apply }
+
+priv const SIZE_WIDTH: u64 = 10
+priv const LABEL_WIDTH: u64 = 16
+priv const KEEP: str = "KEEP"
+
+/// One row before folding.
+priv struct Row {
+    priv size: Kilobytes
+    priv label: str
+    priv path: str
+    /// The parenthesised note after the path, or nothing.
+    priv note: str
+    /// Whether it folds with rows that say the same about other Vitest directories.
+    priv folds: bool
+}
+
+/// The whole plan as text. Everything `apply` would do is in it, down to each repository whose
+/// registrations are pruned, so confirming it authorises nothing it does not show.
+pub fn render_plan(plan: Plan, run: Run) -> str {
+    let out = match run {
+        .DryRun => "=== reclaim-disk [DRY RUN] ===\n\n",
+        .Apply => "=== reclaim-disk [APPLY] ===\n\n",
+    }
+    if plan.removals.is_empty() { out.push("Nothing to reclaim.\n") }
+    push_rows(mut out, [removal_row(removal) for removal in plan.removals])
+    for repository in plan.pruning {
+        push_line(mut out, "", "then", "git worktree prune in $repository")
+    }
+    if !plan.kept.is_empty() || !plan.unexamined.is_empty() {
+        out.push("\nLeft alone:\n")
+        push_rows(mut out, [kept_row(kept) for kept in plan.kept])
+        // The size column stays empty, because the size is what is not known.
+        for directory in plan.unexamined {
+            push_line(mut out, "", KEEP, "${directory.path} (${directory.reason})")
+        }
+    }
+    out.push("\nreclaimable total: ${plan.reclaimable.render()}\n")
+    if run == .DryRun { out.push("(dry run - re-run with --apply to delete)\n") }
+    out
+}
+
+priv fn removal_row(removal: Removal) -> Row {
+    let (label, note) = match removal.action {
+        .Cache(.Delete) | .VitestTemp(_) => ("delete", ""),
+        .Cache(.PruneOlderThan(cutoff)) => ("prune", " (entries last modified before ${cutoff.render()})"),
+        .Worktree { inspection, archive } => (if archive.is_some() { "archive + delete" } else { "delete" }, " (${inspection.state.describe()})"),
+    }
+    Row { size: removal.size, label, path: removal.path.clone(), note, folds: removal.action is .VitestTemp(_) }
+}
+
+priv fn kept_row(kept: Kept) -> Row {
+    Row { size: kept.size, label: KEEP, path: kept.path.clone(), note: " (${kept.reason})", folds: kept.kind == .VitestTemp }
+}
+
+/// Appends `rows`, folding the Vitest directories that agree on where they are, what happens to
+/// them and why. A machine running agents leaks thousands a day, and a row each would push
+/// everything else off the screen. A fold stands where its largest member would.
+priv fn push_rows(mut out: str, rows: Vec<Row>) {
+    let folds: Map<str, Vec<u64>> = Map.new()
+    for at in 0..rows.len() {
+        let row = rows[at]
+        // A row that does not fold gets a key no other row can have.
+        let key = if row.folds { "${parent_of(row.path)}\0${row.label}\0${row.note}" } else { "$at" }
+        folds.push_entry(move key, at)
+    }
+    folds.for_each { _, members =>
+        let first = rows[members[0]]
+        let size = Kilobytes.sum([rows[at].size for at in members]).render()
+        let subject = if members.len() == 1 { first.path.clone() } else { "${members.len()} Vitest temp dirs in ${parent_of(first.path)}" }
+        push_line(mut out, size, first.label, "$subject${first.note}")
+    }
+}
+
+/// Appends one aligned line: the size on the right of its column, the label on the left of its.
+priv fn push_line(mut out: str, size: str, label: str, subject: str) {
+    out.push("  ")
+    out.push_pad_start(size, SIZE_WIDTH, std.text.Char(' '))
+    out.push("  ")
+    out.push_pad_end(label, LABEL_WIDTH, std.text.Char(' '))
+    out.push(" $subject\n")
+}
+
+priv fn parent_of(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// What a run did, as text.
+pub fn render_outcome(outcome: Outcome) -> str {
+    let out = "\n"
+    // First, because for a worktree that is gone this line is the only pointer to its files.
+    for archive in outcome.archives {
+        out.push("archived: $archive\n")
+    }
+    for refusal in outcome.refusals {
+        let (label, receipt) = match refusal.remains {
+            .Untouched => ("refused", ""),
+            .PartiallyRemoved(.None) => ("partially removed", ""),
+            .PartiallyRemoved(.Some(path)) => ("partially removed", " - recover from $path"),
+        }
+        out.push("$label: ${refusal.path} (${refusal.reason})$receipt\n")
+    }
+    let freed = match outcome.freed {
+        .Some(size) => size.render(),
+        .None => "unknown",
+    }
+    out.push("removed ${outcome.removed} target(s)\nfreed:   $freed\n")
+    out
+}

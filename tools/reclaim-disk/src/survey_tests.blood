@@ -1,0 +1,230 @@
+/// What the survey finds, measures and recognises on a real disk.
+namespace reclaim_disk
+
+test "a survey changes nothing, however much it plans to delete" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; cache src/app 90d; worktree app one; echo x > worktrees/app/one/notes; vitest tmp/V1StGXR8_Z5jdHi6B-myT 3H")?
+            let list = "find . -path ./src/app/.git -prune -o -exec stat -f '%N %i %z %m' {} + | sort; git -C src/app worktree list"
+            let before = tree.sh(list)?
+            let plan = tree.plan([.TurboCaches, .Worktrees, .VitestTemp], .Delete)?
+            assert tree.removing(plan) == ["src/app/.turbo/cache", "tmp/V1StGXR8_Z5jdHi6B-myT", "worktrees/app/one"]
+            assert plan.pruning == [tree.at("src/app")]
+            assert tree.sh(list)? == before
+        }?
+    }
+}
+
+test "only cache directly inside .turbo is a cache, and nothing is looked for below a match or a pruned name" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; cache src/deep/er 1d; cache src/a/.turbo/cache/nested 1d; cache src/node_modules/p 1d; cache src/x/.git/y 1d; mkdir -p src/b/.turbo src/c/cache; blob src/c/cache/f; ln -s ../a src/link")?
+            assert tree.removing(tree.plan([.TurboCaches], .Delete)?) == ["src/a/.turbo/cache", "src/deep/er/.turbo/cache"]
+        }?
+    }
+}
+
+test "one directory reached through two spellings or nested roots is one target" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; ln -s src alias; vitest tmp/V1StGXR8_Z5jdHi6B-myT 3H; ln -s tmp tmp2")?
+            let options = tree.options([.TurboCaches, .VitestTemp], .Delete)?
+            options.source_roots = [tree.at("alias"), tree.at("src"), tree.at("src/a"), tree.at("src/")]
+            options.temp_roots = .Some([tree.at("tmp"), tree.at("tmp2")])
+            assert tree.removing(survey(options)?) == ["src/a/.turbo/cache", "tmp/V1StGXR8_Z5jdHi6B-myT"]
+        }?
+    }
+}
+
+test "a cache inside a worktree being removed is left to it, even through a linked source root" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; worktree app one; cache worktrees/app/one 90d; ln -s worktrees linked")?
+            for caches in [CachePolicy.Delete, CachePolicy.PruneOlderThan(held(Cutoff.days_before(std.sys.Clock.wall(), 30))?)] {
+                let options = tree.options([.TurboCaches, .Worktrees], caches)?
+                options.source_roots = [tree.at("linked")]
+                assert tree.removing(survey(options)?) == ["worktrees/app/one"]
+            }
+        }?
+    }
+}
+
+test "a root that does not exist holds nothing" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("rmdir worktrees tmp; cache src/a 1d")?
+            let plan = tree.plan([.TurboCaches, .Worktrees, .VitestTemp], .Delete)?
+            assert tree.removing(plan) == ["src/a/.turbo/cache"]
+            assert plan.unexamined.is_empty()
+        }?
+    }
+}
+
+test "a root that cannot be read fails the scan, named as it was spelled" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("ln -s tmp spelled; chmod 0 tmp")?
+            let options = tree.options([.VitestTemp], .Delete)?
+            options.temp_roots = .Some([tree.at("spelled")])
+            let failure = try { let _ = survey(options)?; "" } catch { failure => failure.render() }
+            assert failure == "could not scan ${tree.at("spelled")} looking for Vitest temp dirs: EACCES: permission denied, scandir '${tree.at("tmp")}'"
+        }?
+    }
+}
+
+test "a directory that cannot be listed or measured is reported, and the rest of the plan survives" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/good 1d; cache src/hidden/app 1d; chmod 0 src/hidden; cache src/part 1d; mkdir src/part/.turbo/cache/sub; chmod 0 src/part/.turbo/cache/sub")?
+            let plan = tree.plan([.TurboCaches], .Delete)?
+            assert tree.removing(plan) == ["src/good/.turbo/cache"]
+            assert tree.unexamined_reason(plan, "src/hidden").contains("EACCES")
+            assert tree.unexamined_reason(plan, "src/part/.turbo/cache").starts_with("could not be measured: du: ")
+            assert plan.unexamined.len() == 2
+        }?
+    }
+}
+
+test "a cache is measured as du measures it, and a pruned one by its stale entries alone" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 90d 60d 1d; mkdir src/a/.turbo/cache/old; blob src/a/.turbo/cache/old/f; ago 90d src/a/.turbo/cache/old; ln src/a/.turbo/cache/1d src/a/.turbo/cache/hard; mkfile -n 1m src/a/.turbo/cache/sparse")?
+            let path = tree.at("src/a/.turbo/cache")
+            let whole = std.num.parse_u64(tree.sh("du -sk src/a/.turbo/cache | cut -f1")?.trim())?
+            assert Inventory.size_of(path)? == Kilobytes { count: whole }
+            let stale = std.num.parse_u64(tree.sh("cd src/a/.turbo/cache; du -sk 90d 60d old | awk '{ n += $$1 } END { print n }'")?.trim())?
+            let month = held(Cutoff.days_before(std.sys.Clock.wall(), 30))?
+            assert Inventory.size_of_stale_entries(path, month)? == Kilobytes { count: stale }
+            assert Inventory.size_of_stale_entries(path, held(Cutoff.days_before(std.sys.Clock.wall(), 365))?)? == Kilobytes { count: 0 }
+        }?
+    }
+}
+
+test "worktrees are looked for at depth two and classified from git" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                repo app
+                for name in clean dirty renamed env modules; do worktree app $$name; done
+                cd worktrees/app
+                echo x >> dirty/README.md
+                git -C renamed mv README.md '?? b'
+                echo secret > env/.env
+                mkdir modules/node_modules; blob modules/node_modules/m
+                git -C ../../src/app worktree add -q --detach "$$HOME/worktrees/shallow"
+                """)?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            assert tree.removing(plan) == ["worktrees/app/clean", "worktrees/app/env", "worktrees/app/modules"]
+            for removal in plan.removals {
+                let archives = removal.action is .Worktree { archive: .Some(_), .. }
+                assert archives == removal.path.ends_with("/env")
+            }
+            let kept = [kept.path.clone() for kept in plan.kept]
+            kept.sort()
+            assert kept == [tree.at("worktrees/app/dirty"), tree.at("worktrees/app/renamed")]
+        }?
+    }
+}
+
+test "only a linked worktree counts as one" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                repo app; worktree app real; mkdir worktrees/app/lost
+                git clone -q src/app worktrees/app/clone
+                git init -q worktrees/inside; mkdir -p worktrees/inside/stray; echo x > worktrees/inside/stray/f
+                """)?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            assert tree.removing(plan) == ["worktrees/app/real"]
+            assert plan.pruning == [tree.at("src/app")]
+            assert tree.unexamined_reason(plan, "worktrees/app/clone") == "not a linked worktree: a main checkout or standalone clone"
+            assert tree.unexamined_reason(plan, "worktrees/inside/stray") == "not a linked worktree: a directory inside the work tree at ${tree.at("worktrees/inside")}"
+            assert tree.unexamined_reason(plan, "worktrees/app/lost").starts_with("could not be inspected: ")
+        }?
+    }
+}
+
+test "a worktree of a bare repository is owned by the repository itself" {
+    let records = std.bytes.of_str("?? a\0")
+    let inspection = parse_inspection("/w/one", records, std.bytes.of_str("/r/x.git/worktrees/one\n/r/x.git\n/w/one\n"))?
+    assert inspection.repository == "/r/x.git"
+    assert parse_inspection("/w/one", records, std.bytes.of_str("/r/x/.git/worktrees/one\n/r/x/.git\n/w/one\n"))?.repository == "/r/x"
+    // A name that is not UTF-8 cannot be told from another, so nothing is claimed.
+    records.push(255)
+    assert (try parse_inspection("/w/one", records, std.bytes.of_str("/r/x/.git/worktrees/one\n/r/x/.git\n/w/one\n"))) is .Err(.NotInspected(_))
+}
+
+test "a Vitest directory is taken on evidence about everything in it" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                cd tmp
+                vitest AAAAAAAAAAAAAAAAAAAAA 3H
+                vitest BBBBBBBBBBBBBBBBBBBBB 3H; touch BBBBBBBBBBBBBBBBBBBBB/ssr
+                vitest deep/CCCCCCCCCCCCCCCCCCCCC 3H
+                mkdir -p DDDDDDDDDDDDDDDDDDDDD/ssr; ago 3H DDDDDDDDDDDDDDDDDDDDD/ssr DDDDDDDDDDDDDDDDDDDDD
+                vitest EEEEEEEEEEEEEEEEEEEEE 3H; echo x > EEEEEEEEEEEEEEEEEEEEE/ssr/notes; ago 3H EEEEEEEEEEEEEEEEEEEEE/ssr
+                vitest FFFFFFFFFFFFFFFFFFFFF 3H; ln -s /tmp FFFFFFFFFFFFFFFFFFFFF/web; ago 3H FFFFFFFFFFFFFFFFFFFFF
+                ln -s AAAAAAAAAAAAAAAAAAAAA GGGGGGGGGGGGGGGGGGGGG
+                mkdir -p cursor-agent-logs-501; echo x > cursor-agent-logs-501/latest.log
+                """)?
+            let plan = tree.plan([.VitestTemp], .Delete)?
+            assert tree.removing(plan) == ["tmp/AAAAAAAAAAAAAAAAAAAAA"]
+            // An empty directory takes no space, so its absence from the plan proves nothing.
+            assert Inventory.inspect_vitest_temp(tree.at("tmp/DDDDDDDDDDDDDDDDDDDDD"))? == .Unrecognised("holds no transformed modules")
+            // Its parent is old, but `ssr` is where a run writes.
+            assert plan.kept.len() == 1 && plan.kept[0].path == tree.at("tmp/BBBBBBBBBBBBBBBBBBBBB")
+            assert plan.unexamined.is_empty()
+        }?
+    }
+}
+
+test "an unreadable environment is reported only when nothing else rules the directory out" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                cd tmp
+                vitest AAAAAAAAAAAAAAAAAAAAA 3H; mkdir -m 0 AAAAAAAAAAAAAAAAAAAAA/web
+                vitest BBBBBBBBBBBBBBBBBBBBB 3H; mkdir -m 0 BBBBBBBBBBBBBBBBBBBBB/web; echo x > BBBBBBBBBBBBBBBBBBBBB/ssr/README
+                vitest CCCCCCCCCCCCCCCCCCCCC 3H; mkdir -m 0 CCCCCCCCCCCCCCCCCCCCC/web; echo x > CCCCCCCCCCCCCCCCCCCCC/package.json
+                """)?
+            let plan = tree.plan([.VitestTemp], .Delete)?
+            assert plan.removals.is_empty() && plan.kept.is_empty()
+            assert plan.unexamined.len() == 1
+            assert tree.unexamined_reason(plan, "tmp/AAAAAAAAAAAAAAAAAAAAA").starts_with("could not be read: EACCES")
+        }?
+    }
+}
+
+test "the machine's own temp directories are searched by default" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("/own/tmp") } {
+        let roots = Inventory.default_temp_roots()
+        assert roots.len() == 3
+        assert roots[0].starts_with("/var/folders/")
+        assert roots[1] == "/own/tmp" && roots[2] == "/private/tmp"
+    }
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        assert Inventory.default_temp_roots().len() == 2
+        assert Inventory.free_space()?.count > 0
+    }
+}
+
+test "a search walks each root once and counts across all of them" {
+    provide { TestHost } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; cache tmp/b 1d; ln -s src alias")?
+            provide { std.sys.Stdio.Capture } {
+                provide { Progress.Line(.Some(1000)) } {
+                    provide { Inventory.Live("") } {
+                        let found = Inventory.find(.TurboCaches, [tree.at("src"), tree.at("alias"), tree.at("tmp")])?
+                        assert found.matches == [tree.at("src/a/.turbo/cache"), tree.at("tmp/b/.turbo/cache")]
+                    }
+                }
+                let shown = std.sys.Stdio.Capture.stdout_text()?
+                // The alias is `src` again, so it is not walked a second time.
+                assert shown.contains("build caches: 0 found  ${tree.at("src")}, ${tree.at("tmp")}\r")
+                assert shown.contains("build caches: 2 found  ${tree.at("tmp/b/.turbo/cache")}")
+            }
+        }?
+    }
+}

@@ -1,0 +1,211 @@
+/// The plan: what a run would remove, what it leaves alone, and why.
+///
+/// A plan is a pure projection of what the survey found, and the only thing [[apply]] reads.
+/// Each removal carries everything needed to carry it out, down to the resolved cutoff and the
+/// files to archive, so what was reported and confirmed cannot drift from what is deleted.
+namespace reclaim_disk
+
+/// Something on disk this tool knows how to reclaim.
+pub struct Target {
+    /// Its physical path.
+    pub path: str
+    /// The disk space removing it would free.
+    pub size: Kilobytes
+    /// What it is.
+    pub kind: TargetKind
+}
+
+/// What a target is, with the facts deciding about it needs.
+pub enum TargetKind {
+    /// A `.turbo/cache` directory.
+    TurboCache
+    /// A linked git worktree.
+    Worktree { inspection: Inspection }
+    /// A directory a Vitest run left behind, last written into at `last_written`.
+    VitestTemp { last_written: std.time.Timestamp }
+}
+
+/// What a run does with every Turbo cache it finds. A cache is derived data, so it is never
+/// archived and never kept.
+@derive(Copy, Eq)
+pub enum CachePolicy {
+    /// Remove the whole cache.
+    Delete
+    /// Remove only the entries the cutoff calls stale.
+    PruneOlderThan { cutoff: Cutoff }
+}
+
+/// Everything a run decided before it looked at the disk.
+@derive(Copy)
+pub struct Policy {
+    /// What happens to every Turbo cache.
+    pub caches: CachePolicy
+    /// A Vitest directory last written into before this instant is taken; a later one may belong
+    /// to a run still in progress.
+    pub vitest_stale_before: Cutoff
+}
+
+/// A removal the plan decided on, carrying what doing it and re-checking it needs.
+pub struct Removal {
+    /// The target's physical path.
+    pub path: str
+    /// The space it frees.
+    pub size: Kilobytes
+    /// How it is removed.
+    pub action: Action
+}
+
+/// How one target is removed.
+pub enum Action {
+    /// Remove a Turbo cache, whole or in part.
+    Cache { policy: CachePolicy }
+    /// Remove a worktree still in the state the survey found, after archiving `archive`.
+    Worktree { inspection: Inspection, archive: Option<Paths> }
+    /// Remove a Vitest directory still last written into at `last_written`.
+    VitestTemp { last_written: std.time.Timestamp }
+}
+
+/// A target the plan leaves alone on purpose.
+pub struct Kept {
+    pub path: str
+    pub size: Kilobytes
+    pub reason: str
+    /// Whether it is one of many Vitest directories, which the report folds together.
+    pub kind: KeptKind
+}
+
+/// What was kept.
+@derive(Copy, Eq)
+pub enum KeptKind { Worktree, VitestTemp }
+
+/// A directory the survey could establish nothing about. It has no size and no state, so it can
+/// never become a [[Removal]].
+pub struct Unexamined {
+    pub path: str
+    pub reason: str
+}
+
+/// What the survey established about one directory.
+pub enum Finding {
+    Examined { target: Target }
+    Unexamined { directory: Unexamined }
+}
+
+/// Every decision of a run.
+pub struct Plan {
+    /// What is removed, largest first.
+    pub removals: Vec<Removal>
+    /// What is left alone on purpose.
+    pub kept: Vec<Kept>
+    /// What could not be examined, and is left alone too.
+    pub unexamined: Vec<Unexamined>
+    /// The space the removals free together.
+    pub reclaimable: Kilobytes
+    /// The repositories whose stale worktree registrations are pruned afterwards: exactly those
+    /// that own a worktree in `removals`.
+    pub pruning: Vec<str>
+}
+
+/// Directory names whose contents a build or an install recreates.
+///
+/// `.gitignore` covers two unrelated things: output a command regenerates, and local state that
+/// exists nowhere else. Ignored paths with one of these as any segment are the first kind and are
+/// deleted; all others are archived.
+pub const REGENERABLE: [str; 6] = ["node_modules", "dist", "build", "target", ".next", ".turbo"]
+
+/// Decides what happens to each of `findings`, in the order they were found.
+pub fn Plan.make(move findings: Vec<Finding>, policy: Policy) -> Plan {
+    let removals: Vec<Removal> = []
+    let kept: Vec<Kept> = []
+    let unexamined: Vec<Unexamined> = []
+    for finding in move findings {
+        match move finding {
+            .Unexamined(directory) => unexamined.push(move directory),
+            .Examined(target) => {
+                if target.size.count == 0 { continue }
+                match decide(move target, policy) {
+                    .Remove(removal) => removals.push(move removal),
+                    .Keep(target) => kept.push(move target),
+                }
+            }
+        }
+    }
+    let removals = without_caches_in_removed_worktrees(move removals)
+    removals.sort_by { a, b => b.size.cmp(a.size) }
+    let reclaimable = Kilobytes.sum([r.size for r in removals])
+    let pruning = owning_repositories(removals)
+    Plan { removals: move removals, kept: move kept, unexamined: move unexamined, reclaimable, pruning: move pruning }
+}
+
+/// One target's fate.
+priv enum Decision {
+    Remove { removal: Removal }
+    Keep { target: Kept }
+}
+
+/// Decides one target's fate.
+priv fn decide(move target: Target, policy: Policy) -> Decision {
+    let Target { path, size, kind } = move target
+    match move kind {
+        .TurboCache => .Remove(Removal { path: move path, size, action: .Cache(policy.caches) }),
+        .VitestTemp(last_written) => if policy.vitest_stale_before.is_after(last_written) {
+            .Remove(Removal { path: move path, size, action: .VitestTemp(last_written) })
+        } else {
+            .Keep(Kept { path: move path, size, reason: "written to recently; a Vitest run may still be using it", kind: .VitestTemp })
+        },
+        .Worktree(inspection) => match WorktreeFate.of(inspection.state) {
+            .Remove(archive) => .Remove(Removal { path: move path, size, action: .Worktree { inspection: move inspection, archive: move archive } }),
+            .Keep => .Keep(Kept { path: move path, size, reason: inspection.state.describe(), kind: .Worktree }),
+        },
+    }
+}
+
+/// What may be done with a worktree.
+@derive(Eq)
+pub enum WorktreeFate {
+    Keep
+    /// Remove it, after archiving the only copies it holds, if any.
+    Remove { archive: Option<Paths> }
+}
+
+/// What may be done with a worktree in `state`. Removing one without an archive takes a state in
+/// which nothing would be lost.
+pub fn WorktreeFate.of(state: WorktreeState) -> WorktreeFate {
+    match state {
+        .Clean => .Remove(.None),
+        .IgnoredOnly(ignored) => .Remove(Paths.from_vec(irreplaceable(ignored.view_of()))),
+        .Untracked { files, ignored } => {
+            let losing = [file.clone() for file in files.view_of()]
+            losing.append_move(irreplaceable(ignored))
+            .Remove(Paths.from_vec(move losing))
+        }
+        .TrackedDirty(_) => .Keep,
+    }
+}
+
+/// The ignored paths no build brings back.
+priv fn irreplaceable(ignored: [str]) -> Vec<str> {
+    [path.clone() for path in ignored if !path.split("/").any({ segment => REGENERABLE.any({ name => name == segment }) })]
+}
+
+/// Drops each cache inside a worktree that is itself being removed: the worktree takes the cache
+/// with it, and planning both would count its size twice. A cache in a worktree that is kept
+/// stays planned.
+priv fn without_caches_in_removed_worktrees(move removals: Vec<Removal>) -> Vec<Removal> {
+    let worktrees = ["${r.path}/" for r in removals if r.action is .Worktree { .. }]
+    removals.retain { r => !(r.action is .Cache(_)) || !worktrees.any({ w => r.path.starts_with(w) }) }
+    removals
+}
+
+/// The repositories owning the worktrees among `removals`, sorted, once each.
+pub fn owning_repositories(removals: Vec<Removal>) -> Vec<str> {
+    let owners: Set<str> = Set.new()
+    for removal in removals {
+        if removal.action is .Worktree { inspection, .. } {
+            let _ = owners.insert(inspection.repository.clone())
+        }
+    }
+    let sorted = owners.items()
+    sorted.sort()
+    sorted
+}

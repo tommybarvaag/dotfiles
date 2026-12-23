@@ -1,0 +1,118 @@
+/// The command line: flags in, report and exit code out.
+///
+/// It decides nothing about what is safe to delete. It does resolve `--age` and `--temp-age` into
+/// the two instants the rest of the run uses.
+namespace reclaim_disk
+
+/// Reclaim disk space from regenerable build caches, abandoned agent worktrees, and the temp directories killed Vitest runs leave behind.
+@derive(cli.Command)
+pub struct Flags {
+    @cli.Command(help: "Actually delete. Without this the run only reports.")
+    pub apply: bool
+    @cli.Command(short: "y", help: "Skip the confirmation prompt. Required when stdin is not a terminal.")
+    pub yes: bool
+    @cli.Command(value_name: "DAYS", help: "Only consider turbo cache entries older than this many days. Omit to take whole caches.")
+    pub age: Option<u64>
+    @cli.Command(default: "all", help: "Which categories to consider.")
+    pub only: Only
+    @cli.Command(value_name: "DIR", help: "Root whose turbo caches are scanned. Repeatable; replaces the defaults (~/src, ~/.t3).")
+    pub source_root: Vec<str>
+    @cli.Command(value_name: "DIR", help: "Root containing agent worktrees. Defaults to ~/.grok/worktrees.")
+    pub worktree_root: Option<str>
+    @cli.Command(value_name: "DIR", help: "Temp root searched for leaked Vitest directories. Repeatable; replaces the defaults ($$TMPDIR, the per-user temp dir, /private/tmp).")
+    pub temp_root: Vec<str>
+    @cli.Command(value_name: "HOURS", default: "1", help: "Only take Vitest temp directories nothing has written to for this many hours.")
+    pub temp_age: u64
+}
+
+/// The categories `--only` can narrow a run to.
+@derive(Copy, Eq, Show, cli.Value)
+pub enum Only { All, Turbo, Worktrees, Vitest }
+
+/// What a parsed command line asks for.
+pub struct Request {
+    pub run: Run
+    /// Whether to delete without asking.
+    pub assume_yes: bool
+    pub survey: SurveyOptions
+}
+
+/// This tool's version.
+priv const VERSION: str = "1.0.0"
+
+/// Parses `args` into a request, resolving both ages against `now` and the default roots against
+/// `home`. A request for the version comes back as a [[cli.Usage]] too, as one for help does.
+pub fn Request.parse(args: Vec<str>, now: std.time.Timestamp, home: str) -> Request fails { cli.Usage } {
+    let flags = try { cli.parse_versioned<Flags>("reclaim-disk", VERSION, args)? } catch {
+        usage => fail if usage.kind is .Version { cli.Usage { message: "reclaim-disk v$VERSION\n", ..usage } } else { usage },
+    }
+    Request.from_flags(move flags, now, home)?
+}
+
+/// Turns `flags` into a request.
+priv fn Request.from_flags(move flags: Flags, now: std.time.Timestamp, home: str) -> Request fails { cli.Usage } {
+    let caches: CachePolicy = match flags.age {
+        .None => .Delete,
+        .Some(days) => match Cutoff.days_before(now, days) {
+            .Some(cutoff) => .PruneOlderThan(cutoff),
+            .None => fail cli.refuse("error: --age must be a whole number of days between 1 and $MAX_AGE_DAYS, but was $days."),
+        },
+    }
+    let .Some(vitest_stale_before) = Cutoff.hours_before(now, flags.temp_age) else {
+        fail cli.refuse("error: --temp-age must be a whole number of hours between 1 and $MAX_AGE_HOURS, but was ${flags.temp_age}.")
+    }
+    let source_roots: Vec<str> = if flags.source_root.is_empty() { ["$home/src", "$home/.t3"] } else { flags.source_root }
+    Request {
+        run: if flags.apply { .Apply } else { .DryRun },
+        assume_yes: flags.yes,
+        survey: SurveyOptions {
+            categories: match flags.only {
+                .All => [.TurboCaches, .Worktrees, .VitestTemp],
+                .Turbo => [.TurboCaches],
+                .Worktrees => [.Worktrees],
+                .Vitest => [.VitestTemp],
+            },
+            source_roots,
+            worktree_root: flags.worktree_root ?? "$home/.grok/worktrees",
+            temp_roots: if flags.temp_root.is_empty() { .None } else { .Some(flags.temp_root) },
+            policy: Policy { caches, vitest_stale_before },
+        },
+    }
+}
+
+/// Runs `request` and answers the exit code: zero only when everything it was asked for happened,
+/// or its user declined.
+pub fn run(request: Request) -> u8 needs { Inventory, Mutator, Progress, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { std.sys.IoError } {
+    let plan = try { survey(request.survey)? } catch {
+        failure => {
+            Progress.done()
+            return stop(failure.render())
+        }
+    }
+    Progress.done()
+    std.sys.Stdio.write_out(render_plan(plan, request.run))?
+    if request.run == .DryRun || plan.removals.is_empty() { return 0 }
+
+    if !request.assume_yes {
+        match confirm("Delete ${plan.removals.len()} target(s), freeing ${plan.reclaimable.render()}?")? {
+            .Confirmed => (),
+            .Declined => {
+                std.sys.Stdio.write_out("Aborted. Nothing was deleted.\n")?
+                return 0
+            }
+            // Nothing was reclaimed and nobody chose that, which a scheduled run has to see.
+            .NoTerminal => return stop("refusing to delete without confirmation; re-run with --yes"),
+        }
+    }
+    let outcome = try { apply(move plan)? } catch {
+        failure => return stop(failure.render()),
+    }
+    std.sys.Stdio.write_out(render_outcome(outcome))?
+    if outcome.refusals.is_empty() { 0 } else { 1 }
+}
+
+/// Says on standard error why the run ends here, so piped output is still the report alone.
+priv fn stop(summary: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $summary")
+    1
+}

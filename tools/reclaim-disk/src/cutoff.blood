@@ -1,0 +1,50 @@
+/// The instant an age on the command line refers to, resolved once per run.
+///
+/// A day count is a moving target: `--age 30` names one set of entries now and another a minute
+/// from now. So an age is parsed and resolved once, before anything is read, and the instant
+/// travels: the survey measures by it, the report prints it and the deletion re-applies it.
+namespace reclaim_disk
+
+/// The oldest age `--age` accepts, in days: ten years.
+pub const MAX_AGE_DAYS: u64 = 3_650
+/// The oldest age `--temp-age` accepts, in hours: the same ten years.
+pub const MAX_AGE_HOURS: u64 = 87_600
+
+priv const NS_PER_SECOND: i64 = 1_000_000_000
+priv const NS_PER_HOUR: i64 = 3_600_000_000_000
+
+/// An instant strictly before the run began. Only an age within bounds makes one, so an age of
+/// zero cannot resolve to a cutoff that everything on disk predates.
+@derive(Copy, Eq, Show)
+pub struct Cutoff { priv at: std.time.Timestamp }
+
+/// The instant `days` before `now`, or `None` unless `days` is from one to [[MAX_AGE_DAYS]].
+pub fn Cutoff.days_before(now: std.time.Timestamp, days: u64) -> Option<Cutoff> {
+    if days < 1 || days > MAX_AGE_DAYS { return .None }
+    .Some(Cutoff { at: std.time.Timestamp { ns: now.ns - days.to_i64() * 24 * NS_PER_HOUR } })
+}
+
+/// The instant `hours` before `now`, or `None` unless `hours` is from one to [[MAX_AGE_HOURS]].
+pub fn Cutoff.hours_before(now: std.time.Timestamp, hours: u64) -> Option<Cutoff> {
+    if hours < 1 || hours > MAX_AGE_HOURS { return .None }
+    .Some(Cutoff { at: std.time.Timestamp { ns: now.ns - hours.to_i64() * NS_PER_HOUR } })
+}
+
+/// Whether something last written at `written` was written before the cutoff.
+pub fn Cutoff.is_after(cutoff: Cutoff, written: std.time.Timestamp) -> bool {
+    written.ns < cutoff.at.ns
+}
+
+/// Whether a cache entry last modified at `modified` is stale.
+///
+/// Compared in whole seconds, as `find -not -newermt` compares and as [[Cutoff.render]] prints,
+/// so an entry is judged against the instant the report names and not a fraction beside it.
+pub fn Cutoff.is_stale(cutoff: Cutoff, modified: std.time.Timestamp) -> bool {
+    modified.ns.div_floor(NS_PER_SECOND) <= cutoff.at.ns.div_floor(NS_PER_SECOND)
+}
+
+/// The cutoff in UTC, to the second: `2026-01-31 08:00:00 +0000`.
+pub fn Cutoff.render(cutoff: Cutoff) -> str { std.time.format_civil(std.time.utc(cutoff.at), "%F %T +0000") }
+
+/// `at` as an ISO 8601 instant in UTC, always to the millisecond: `2026-01-31T08:00:00.000Z`.
+pub fn iso_millis(at: std.time.Timestamp) -> str { "${std.time.format_civil(std.time.utc(at), "%FT%T.%N")[..23]}Z" }

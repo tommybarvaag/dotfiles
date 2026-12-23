@@ -1,0 +1,78 @@
+/// Scan progress on one repainted terminal line.
+///
+/// It is deliberately modest: no spinner and no hidden cursor, so nothing is left to clean up if
+/// the process dies.
+namespace reclaim_disk
+
+/// Told what a scan is doing while it runs.
+pub shareable service Progress {
+    /// A search for `category` begins below `roots`. The counts start over.
+    fn scanning(category: Category, roots: Vec<str>);
+    /// A match was found at `path`.
+    fn found(path: str);
+    /// `path` was measured.
+    fn measured(path: str);
+    /// Nothing more is coming: clears the line.
+    fn done();
+}
+
+priv const CLEAR_LINE: str = "\r\u{1b}[2K"
+
+/// What the line shows.
+priv struct Counts {
+    priv looking_for: str
+    priv found: u64
+    priv measured: u64
+    priv latest: str
+}
+
+/// Draws the line on a terminal `columns` wide, or nothing at all when standard output is not a
+/// terminal, so piped output holds only the report.
+pub layer Progress.Line(columns: Option<u64>): Progress needs { std.sys.Stdio } {
+    let counts: Shared<Mutex<Counts>> = Shared.new_mutex<Counts>(Counts { looking_for: "", found: 0, measured: 0, latest: "" })
+    fn scanning(category: Category, roots: Vec<str>) {
+        repaint(counts, columns) { mut c => c = Counts { looking_for: category.name(), found: 0, measured: 0, latest: std.text.join(roots, ", ") } }
+    }
+    fn found(path: str) {
+        repaint(counts, columns) { mut c =>
+            c.found += 1
+            c.latest = path.clone()
+        }
+    }
+    fn measured(path: str) {
+        repaint(counts, columns) { mut c =>
+            c.measured += 1
+            c.latest = path.clone()
+        }
+    }
+    fn done() {
+        if columns is .Some(_) { draw(CLEAR_LINE) }
+    }
+}
+
+/// Applies `change` and redraws while holding the lock, so two workers' lines cannot interleave.
+priv fn repaint(counts: view Shared<Mutex<Counts>>, columns: Option<u64>, change: (mut Counts) -> ()) needs { std.sys.Stdio } {
+    let .Some(width) = columns else { return }
+    Shared.with_mutex(counts) { mut c =>
+        change(mut c)
+        draw("$CLEAR_LINE${render_line(c, width)}")
+    }
+}
+
+/// The line, one column short of `columns` so the terminal does not wrap it.
+priv fn render_line(counts: Counts, columns: u64) -> str {
+    let measured = if counts.measured > 0 { ", ${counts.measured} measured" } else { "" }
+    let line = "  ${counts.looking_for}: ${counts.found} found$measured  ${counts.latest}"
+    let room = if columns > 0 { columns - 1 } else { 0 }
+    let end: u64 = 0
+    while end < line.len() && room > 0 {
+        end += std.text.decode_char(line, end).len
+        room -= 1
+    }
+    line[..end].clone()
+}
+
+/// Writes `text`. Progress that cannot be shown never fails a scan.
+priv fn draw(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}

@@ -1,1 +1,4 @@
+# The compiler's cache, beside whatever it was pointed at.
+.blood/
+# Left behind by the TypeScript version this replaced.
 node_modules/

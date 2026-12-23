@@ -1,0 +1,58 @@
+/// What a directory in a temp root has to look like to count as one Vitest leaked.
+///
+/// Vitest gives each project of each run a directory `<tmpdir>/<nanoid>/`, writes every
+/// transformed module to `<environment>/<sha1>` beneath it, and removes the directory only when
+/// the run closes cleanly. A killed run leaves it behind.
+///
+/// The name alone proves nothing: a temp root is shared by everything on the machine, and
+/// `cursor-agent-logs-501` is 21 characters of the nanoid alphabet too. So a directory is
+/// recognised by everything it holds, and one entry the rule does not explain disqualifies it.
+/// Environment names are not checked, because a project may call its environment anything.
+namespace reclaim_disk
+
+/// What reading a candidate directory established.
+@derive(Eq)
+pub enum VitestInspection {
+    /// Vitest wrote it, and last wrote into it at `last_written`.
+    Recognised { last_written: std.time.Timestamp }
+    /// Vitest would not have produced it: `reason` is the first thing that says so.
+    Unrecognised { reason: str }
+    /// Nothing is there. Between a survey and a deletion that is a run that finished and cleaned
+    /// up after itself.
+    Absent
+}
+
+/// Whether `name` is worth reading the directory for: 21 characters of the nanoid alphabet. A
+/// filter on the search, never evidence.
+pub fn is_vitest_candidate_name(name: str) -> bool {
+    name.len() == 21 && std.slice.all<u8>(name) { c => std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+}
+
+/// Whether `name` is a transformed module's: the SHA-1 of its id in lowercase hex.
+priv fn is_module_name(name: str) -> bool {
+    name.len() == 40 && std.slice.all<u8>(name) { c => std.text.is_ascii_digit(c) || c >= 'a' && c <= 'f' }
+}
+
+/// Why a candidate called `name` holding `entries` is not Vitest's, from its first level alone,
+/// so a stranger's directory is ruled out before anything inside it is read.
+pub fn screen_candidate(name: str, entries: Vec<std.sys.DirEntry>) -> Option<str> {
+    if !is_vitest_candidate_name(name) { return .Some("not named like a Vitest project directory") }
+    for entry in entries {
+        if entry.kind != .Dir { return .Some(not_a_directory(entry.name)) }
+    }
+    .None
+}
+
+/// Why the environment directory `name` holding `modules` is not Vitest's: it may hold only
+/// regular files named by a SHA-1.
+pub fn screen_environment(name: str, modules: Vec<std.sys.DirEntry>) -> Option<str> {
+    for module in modules {
+        if module.kind != .File || !is_module_name(module.name) {
+            return .Some("$name/${module.name} is not a transformed module")
+        }
+    }
+    .None
+}
+
+/// Says that `name`, directly inside a candidate, should have been an environment directory.
+pub fn not_a_directory(name: str) -> str { "holds $name, which is not a directory" }

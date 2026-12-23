@@ -1,0 +1,105 @@
+/// Reads a Vitest candidate from the disk for `vitest.blood` to judge.
+///
+/// The answer decides whether the directory is deleted, so every path is `lstat`ed before it is
+/// listed, and reading stops at the first thing Vitest would not have written.
+namespace reclaim_disk
+
+/// A filesystem call that failed while a candidate was read.
+pub struct ReadFailed {
+    pub error: std.os.Errno
+    pub operation: str
+    pub path: str
+}
+
+/// `failure` in one line.
+pub fn ReadFailed.render(failure: ReadFailed) -> str { describe_os_error(failure.error, failure.operation, failure.path) }
+
+/// Reads the candidate at `candidate` and recognises it.
+///
+/// Environments are read one at a time. One that disqualifies the candidate is an answer even
+/// when a sibling cannot be read; a failed read counts only when none does.
+pub fn read_vitest_temp(candidate: str) -> VitestInspection needs { std.os.Libc } fails { ReadFailed } {
+    let .Some(present) = lstat_if_present(candidate)? else { return .Absent }
+    if !(present.kind is .Dir) { return .Unrecognised("not a directory") }
+    let entries = try { list_entries(candidate)? } catch { failure => return look_again(candidate, failure)? }
+    if screen_candidate(base_name(candidate), entries) is .Some(reason) { return .Unrecognised(reason) }
+
+    let modules: u64 = 0
+    let last_written = present.modified
+    let failed: Option<ReadFailed> = .None
+    for entry in entries {
+        match (try read_environment(std.path.join(candidate, entry.name), entry.name)) {
+            .Ok(.Modules { count, written }) => {
+                modules += count
+                last_written = std.num.max(last_written, written)
+            }
+            .Ok(.Stray(reason)) => return .Unrecognised(reason.clone()),
+            .Err(failure) => if failed.is_none() { failed = .Some(failure.clone()) },
+        }
+    }
+    if failed is .Some(failure) { return look_again(candidate, failure)? }
+    // An empty directory is evidence of nothing.
+    if modules == 0 { return .Unrecognised("holds no transformed modules") }
+    .Recognised(last_written)
+}
+
+/// What one environment directory says about its candidate.
+priv enum Environment {
+    /// It holds only transformed modules, and gained or lost one last at `written`.
+    Modules { count: u64, written: std.time.Timestamp }
+    /// It rules the candidate out.
+    Stray { reason: str }
+}
+
+/// Reads the environment directory `name` at `path`.
+priv fn read_environment(path: str, name: str) -> Environment needs { std.os.Libc } fails { ReadFailed } {
+    let stat = lstat_for_read(path)?
+    if !(stat.kind is .Dir) { return .Stray(not_a_directory(name)) }
+    let entries = try { list_entries(path)? } catch {
+        // Replaced by something else since the `lstat`.
+        ReadFailed { error, .. } if error.code == std.os.ENOTDIR => return .Stray(not_a_directory(name)),
+        failure => fail failure,
+    }
+    match screen_environment(name, entries) {
+        .Some(reason) => .Stray(reason),
+        .None => .Modules { count: entries.len(), written: stat.modified },
+    }
+}
+
+/// Decides what a failed read means by looking at the candidate again.
+///
+/// "No such file" from a listing proves nothing about the candidate itself: something beneath it
+/// may have gone. Only an `lstat` that finds nothing means it is absent.
+priv fn look_again(candidate: str, failure: ReadFailed) -> VitestInspection needs { std.os.Libc } fails { ReadFailed } {
+    if !is_absent(failure.error) { fail failure.clone() }
+    match lstat_if_present(candidate)? {
+        .None => .Absent,
+        .Some(now) => if now.kind is .Dir { fail failure.clone() } else { .Unrecognised("not a directory") },
+    }
+}
+
+/// What is at `path` itself, or `None` when nothing is.
+priv fn lstat_if_present(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } fails { ReadFailed } {
+    try { .Some(lstat_for_read(path)?) } catch {
+        ReadFailed { error, .. } if error.code == std.os.ENOENT => .None,
+        failure => fail failure,
+    }
+}
+
+priv fn lstat_for_read(path: str) -> std.sys.Stat needs { std.os.Libc } fails { ReadFailed } {
+    try { std.sys.stat_meta(std.os.lstat(path)?) } catch {
+        error => fail ReadFailed { error, operation: "lstat", path: path.clone() },
+    }
+}
+
+/// The entries of `directory`. A name that is not UTF-8 is an entry too, and never one of
+/// Vitest's.
+priv fn list_entries(directory: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } fails { ReadFailed } {
+    let std.os.DirListing { entries, invalid } = try { std.os.list_dir_lossless(directory)? } catch {
+        error => fail ReadFailed { error, operation: "scandir", path: directory.clone() },
+    }
+    for name in invalid {
+        entries.push(std.sys.DirEntry { name: std.sys.decode_utf8_lossy(name), kind: .Other })
+    }
+    entries
+}
