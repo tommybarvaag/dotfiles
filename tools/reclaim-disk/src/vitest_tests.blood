@@ -1,0 +1,38 @@
+namespace reclaim_disk
+
+priv const PROJECT: str = "V1StGXR8_Z5jdHi6B-myT"
+priv const MODULE: str = "0123456789abcdef0123456789abcdef01234567"
+
+priv fn directory(move name: str) -> std.sys.DirEntry { std.sys.DirEntry { name, kind: .Dir } }
+
+priv fn file(name: str) -> std.sys.DirEntry { std.sys.DirEntry { name: "$name", kind: .File } }
+
+test "a candidate's name is 21 characters of the nanoid alphabet" {
+    for name in [PROJECT, "cursor-agent-logs-501", "_____________________"] {
+        assert is_vitest_candidate_name(name)
+    }
+    for name in ["", "V1StGXR8_Z5jdHi6B-my", "V1StGXR8_Z5jdHi6B-myTT", "V1StGXR8.Z5jdHi6B-myT", "V1StGXR8 Z5jdHi6B-myT", "V1StGXR8_Z5jdHi6B-m\u{e6}"] {
+        assert !is_vitest_candidate_name(name)
+    }
+}
+
+test "only directories directly inside a candidate keep it one" {
+    assert screen_candidate(PROJECT, []).is_none()
+    assert screen_candidate(PROJECT, [directory("ssr"), directory("any name")]).is_none()
+    for kind in [std.sys.FileKind.File, std.sys.FileKind.Other] {
+        assert screen_candidate(PROJECT, [directory("ssr"), std.sys.DirEntry { name: "x", kind }]) == .Some("holds x, which is not a directory")
+    }
+    assert screen_candidate("README", [directory("ssr")]) == .Some("not named like a Vitest project directory")
+}
+
+test "only regular files named by a SHA-1 keep an environment one" {
+    assert screen_environment("ssr", []).is_none()
+    assert screen_environment("ssr", [file(MODULE)]).is_none()
+    let strays: Vec<std.sys.DirEntry> = [
+        file("latest.log"), std.sys.DirEntry { name: MODULE, kind: .Dir }, std.sys.DirEntry { name: MODULE, kind: .Other },
+        file(MODULE.replace("a", "A")), file("${MODULE[1..]}"), file("${MODULE}0"),
+    ]
+    for stray in strays {
+        assert screen_environment("ssr", [file(MODULE), stray.clone()]) == .Some("ssr/${stray.name} is not a transformed module")
+    }
+}

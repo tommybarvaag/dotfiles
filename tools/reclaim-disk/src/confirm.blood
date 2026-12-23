@@ -1,0 +1,71 @@
+/// The question asked before anything is deleted.
+namespace reclaim_disk
+
+/// What asking established. Three outcomes and not two: a run that had nobody to ask is not one
+/// whose user said no.
+@derive(Copy, Eq, Show)
+pub enum Confirmation { Confirmed, Declined, NoTerminal }
+
+/// What one read from the terminal meant.
+@derive(Copy, Eq, Show)
+pub enum Keypress { Yes, No, Quit, Other }
+
+/// Asks `question` on the terminal and waits for an answer: `y` confirms, and `n`, Enter, Ctrl-C
+/// and the end of input decline. Any other key rings the bell.
+pub fn confirm(question: str) -> Confirmation needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) { return .NoTerminal }
+    std.sys.Stdio.write_out("\u{1b}[?25l\u{1b}[96m?\u{1b}[0m \u{1b}[1m$question\u{1b}[0m \u{1b}[90m\u{203a}\u{1b}[0m \u{1b}[90m(y/N)\u{1b}[0m")?
+    let answer = read_answer_raw()
+    std.sys.Stdio.write_out(match answer {
+        .Yes => settled(question, "yes"),
+        .No => settled(question, "no"),
+        .Quit | .Other => "\u{1b}[?25h",
+    })?
+    if answer == .Yes { .Confirmed } else { .Declined }
+}
+
+/// Reads an answer with the terminal in raw mode and puts the terminal back. Input that cannot be
+/// read has given no consent, so it is `Quit`.
+priv fn read_answer_raw() -> Keypress needs { std.sys.Stdio, std.sys.Tty } {
+    let stdin = std.os.from_raw(0)
+    let answer = try {
+        let mode = std.sys.Tty.raw_mode(stdin)?
+        let pressed = try read_answer()
+        std.sys.Tty.restore(stdin, mode)?
+        pressed?
+    } catch { std.sys.IoError { .. } => Keypress.Quit }
+    let _ = std.os.into_raw(move stdin)
+    answer
+}
+
+/// Reads until something is an answer.
+priv fn read_answer() -> Keypress needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let typed = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut typed, 64)? > 0 {
+        let key = Keypress.parse(typed)
+        if key is .Other | .Quit { std.sys.Stdio.write_out("\u{7}")? }
+        if key != .Other { return key }
+        typed.clear()
+    }
+    .Quit
+}
+
+/// What the bytes of one read mean. Several at once are an arrow key, Alt with a letter or a
+/// paste, and none of those is an answer, whatever letters it holds.
+pub fn Keypress.parse(typed: [u8]) -> Keypress {
+    for byte in typed {
+        // Ctrl-C and Ctrl-D.
+        if byte == 3 || byte == 4 { return .Quit }
+    }
+    if typed.len() != 1 { return .Other }
+    match typed[0] {
+        'y' | 'Y' => .Yes,
+        'n' | 'N' | '\r' | '\n' => .No,
+        _ => .Other,
+    }
+}
+
+/// Replaces the question with itself and its answer.
+priv fn settled(question: str, answer: str) -> str {
+    "$CLEAR_LINE\u{1b}[32m\u{2714}\u{1b}[0m \u{1b}[1m$question\u{1b}[0m \u{1b}[90m\u{2026}\u{1b}[0m $answer\n\u{1b}[?25h"
+}

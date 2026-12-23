@@ -1,0 +1,154 @@
+namespace reclaim_disk
+
+/// 2026-03-01T12:00:00Z.
+priv const NOON: std.time.Timestamp = std.time.Timestamp { ns: 1_772_366_400_000_000_000 }
+
+/// A policy that deletes whole caches and takes Vitest directories untouched for an hour.
+pub fn delete_policy(now: std.time.Timestamp) -> Policy fails { Nothing } {
+    Policy { caches: .Delete, vitest_stale_before: held(Cutoff.hours_before(now, 1))? }
+}
+
+priv fn cache_at(move path: str, count: u64) -> Finding {
+    .Examined(Target { path, size: Kilobytes { count }, kind: .TurboCache })
+}
+
+priv fn worktree_at(move path: str, count: u64, move repository: str, records: Vec<str>) -> Finding {
+    .Examined(Target { path, size: Kilobytes { count }, kind: .Worktree(Inspection { repository, state: WorktreeState.classify(records) }) })
+}
+
+priv fn vitest_at(move path: str, count: u64, minutes_old: i64) -> Finding {
+    .Examined(Target { path, size: Kilobytes { count }, kind: .VitestTemp(std.time.Timestamp { ns: NOON.ns - minutes_old * 60_000_000_000 }) })
+}
+
+priv fn removal_paths(plan: Plan) -> Vec<str> { [removal.path.clone() for removal in plan.removals] }
+
+priv fn kept_paths(plan: Plan) -> Vec<str> { [kept.path.clone() for kept in plan.kept] }
+
+test "a worktree goes outright only when nothing in it would be lost" {
+    let outright: Vec<Vec<str>> = [
+        [], ["!! node_modules/"], ["!! packages/a/dist/", "!! .next/", "!! build/", "!! target/", "!! .turbo/"], ["!! node_modules/.env"],
+    ]
+    for records in outright {
+        assert WorktreeFate.of(WorktreeState.classify(records)) == .Remove(.None)
+    }
+}
+
+test "everything git never recorded and no build recreates is archived first" {
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        (["?? notes.md"], ["notes.md"]),
+        (["!! .env", "!! node_modules/"], [".env"]),
+        (["?? notes.md", "!! .env", "!! dist/"], ["notes.md", ".env"]),
+        // An untracked path is somebody's work whatever it is called.
+        (["?? dist/"], ["dist/"]),
+        // A whole segment counts, not part of one.
+        (["!! node_modules.bak/", "!! rebuild/", "!! .envrc"], ["node_modules.bak/", "rebuild/", ".envrc"]),
+    ]
+    for (records, archived) in cases {
+        assert WorktreeFate.of(WorktreeState.classify(records)) == .Remove(.Some(some_paths(archived.clone())?))
+    }
+}
+
+test "a worktree with tracked changes is kept, and neither counted nor pruned" {
+    let plan = Plan.make([worktree_at("/w/a/dirty", 50, "/src/a", [" M a", "?? b"]), worktree_at("/w/b/clean", 10, "/src/b", [])], delete_policy(NOON)?)
+    assert removal_paths(plan) == ["/w/b/clean"]
+    assert kept_paths(plan) == ["/w/a/dirty"]
+    assert plan.kept[0].reason == "1 modified tracked file(s)"
+    assert plan.reclaimable == Kilobytes { count: 10 }
+    assert plan.pruning == ["/src/b"]
+}
+
+test "a Vitest directory is kept until nothing has written to it for the whole age" {
+    let plan = Plan.make([vitest_at("/t/old", 1, 61), vitest_at("/t/edge", 1, 60), vitest_at("/t/new", 1, 1)], delete_policy(NOON)?)
+    assert removal_paths(plan) == ["/t/old"]
+    assert kept_paths(plan) == ["/t/edge", "/t/new"]
+    assert plan.kept[0].reason == "written to recently; a Vitest run may still be using it"
+}
+
+test "removals come largest first, equal ones in the order they were found, and empty ones not at all" {
+    let plan = Plan.make([cache_at("/a", 1), cache_at("/b", 0), cache_at("/c", 9), vitest_at("/d", 1, 90), vitest_at("/e", 0, 1)], delete_policy(NOON)?)
+    assert removal_paths(plan) == ["/c", "/a", "/d"]
+    assert plan.kept.is_empty()
+    assert plan.reclaimable == Kilobytes { count: 11 }
+    assert plan.pruning.is_empty()
+}
+
+test "a cache is left to the worktree around it only when that worktree goes" {
+    let plan = Plan.make([
+        cache_at("/w/a/clean/.turbo/cache", 5), cache_at("/w/a/clean-too/.turbo/cache", 4), cache_at("/w/a/dirty/.turbo/cache", 3),
+        worktree_at("/w/a/clean", 20, "/src/a", []), worktree_at("/w/a/dirty", 30, "/src/a", [" M x"]),
+    ], delete_policy(NOON)?)
+    assert removal_paths(plan) == ["/w/a/clean", "/w/a/clean-too/.turbo/cache", "/w/a/dirty/.turbo/cache"]
+    assert plan.reclaimable == Kilobytes { count: 27 }
+}
+
+test "a pruned cache carries the resolved cutoff" {
+    let cutoff = held(Cutoff.days_before(NOON, 30))?
+    let plan = Plan.make([cache_at("/a", 1)], Policy { caches: .PruneOlderThan(cutoff), ..delete_policy(NOON)? })
+    assert plan.removals[0].action is .Cache(.PruneOlderThan(carried)) && carried == cutoff
+}
+
+test "a repository losing several worktrees is pruned once" {
+    let plan = Plan.make([worktree_at("/w/b/1", 1, "/src/b", []), worktree_at("/w/a/1", 1, "/src/a", []), worktree_at("/w/b/2", 1, "/src/b", [])], delete_policy(NOON)?)
+    assert plan.pruning == ["/src/a", "/src/b"]
+}
+
+test "what could not be examined is carried and never removed" {
+    let plan = Plan.make([.Unexamined(Unexamined { path: "/x", reason: "why" })], delete_policy(NOON)?)
+    assert plan.removals.is_empty() && plan.kept.is_empty()
+    assert plan.unexamined[0].path == "/x" && plan.unexamined[0].reason == "why"
+}
+
+test "the report shows every decision, with Vitest directories folded per root" {
+    let plan = Plan.make([
+        cache_at("/src/a/.turbo/cache", 2048),
+        worktree_at("/w/a/1", 300, "/src/a", ["?? n", "!! .env"]), worktree_at("/w/a/2", 10, "/src/a", [" M x"]),
+        vitest_at("/t/one", 100, 90), vitest_at("/t/two", 200, 90), vitest_at("/u/three", 7, 90), vitest_at("/t/live", 6, 1), vitest_at("/t/live2", 5, 1),
+        .Unexamined(Unexamined { path: "/w/x", reason: "could not be inspected: no" }),
+    ], delete_policy(NOON)?)
+    let rows = """
+              2.0 MB  delete           /src/a/.turbo/cache
+              300 KB  archive + delete /w/a/1 (1 untracked file(s), 1 ignored path(s))
+              300 KB  delete           2 Vitest temp dirs in /t
+                7 KB  delete           /u/three
+                      then             git worktree prune in /src/a
+
+        Left alone:
+               10 KB  KEEP             /w/a/2 (1 modified tracked file(s))
+               11 KB  KEEP             2 Vitest temp dirs in /t (written to recently; a Vitest run may still be using it)
+                      KEEP             /w/x (could not be inspected: no)
+
+        reclaimable total: 2.6 MB
+
+        """
+    assert render_plan(plan, .DryRun) == "=== reclaim-disk [DRY RUN] ===\n\n$rows(dry run - re-run with --apply to delete)\n"
+    assert render_plan(plan, .Apply) == "=== reclaim-disk [APPLY] ===\n\n$rows"
+}
+
+test "an empty plan says so, and a pruned cache names its cutoff" {
+    assert render_plan(Plan.make([], delete_policy(NOON)?), .Apply) == "=== reclaim-disk [APPLY] ===\n\nNothing to reclaim.\n\nreclaimable total: 0 KB\n"
+    let policy = Policy { caches: .PruneOlderThan(held(Cutoff.days_before(NOON, 30))?), ..delete_policy(NOON)? }
+    assert render_plan(Plan.make([cache_at("/a", 1)], policy), .Apply).contains("prune            /a (entries last modified before 2026-01-30 12:00:00 +0000)\n")
+}
+
+test "the outcome names every archive, and tells a refused target from a half-removed one" {
+    let outcome = Outcome {
+        archives: ["/z/1.tar.gz", "/z/2.tar.gz"], removed: 3, freed: .Some(Kilobytes { count: 2048 }),
+        refusals: [
+            Refusal { path: "/a", reason: "changed", remains: .Untouched },
+            Refusal { path: "/b", reason: "denied", remains: .PartiallyRemoved(.None) },
+            Refusal { path: "/c", reason: "denied", remains: .PartiallyRemoved(.Some("/z/2.tar.gz")) },
+        ],
+    }
+    assert render_outcome(outcome) == """
+
+        archived: /z/1.tar.gz
+        archived: /z/2.tar.gz
+        refused: /a (changed)
+        partially removed: /b (denied)
+        partially removed: /c (denied) - recover from /z/2.tar.gz
+        removed 3 target(s)
+        freed:   2.0 MB
+
+        """
+    assert render_outcome(Outcome { archives: [], removed: 0, refusals: [], freed: .None }) == "\nremoved 0 target(s)\nfreed:   unknown\n"
+}

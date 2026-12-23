@@ -1,0 +1,323 @@
+/// What carrying out a plan leaves on a real disk. Each test asserts what survived.
+namespace reclaim_disk
+
+/// The names in the archive at `path`, one per line.
+priv fn Tree.archived(tree: Tree, path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, FixtureFailed } {
+    tree.sh("tar -tzf '$path'")?
+}
+
+/// The only refusal in `outcome`, as `path: reason`, with where to recover from when it has one.
+priv fn Tree.only_refusal(tree: Tree, outcome: Outcome) -> str {
+    if outcome.refusals.len() != 1 { return "${outcome.refusals.len()} refusals" }
+    let refusal = outcome.refusals[0]
+    let remains = match refusal.remains {
+        .Untouched => "untouched",
+        .PartiallyRemoved(.None) => "partly removed",
+        .PartiallyRemoved(.Some(_)) => "partly removed, archived",
+    }
+    "${refusal.path[tree.root.len() + 1..]}: ${refusal.reason} [$remains]"
+}
+
+test "a clean worktree goes, and only its own repository is pruned" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                repo app; worktree app one
+                repo bystander; worktree bystander gone; rm -rf worktrees/bystander
+                """)?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                assert outcome.removed == 1 && outcome.refusals.is_empty() && outcome.archives.is_empty()
+            }
+            assert !tree.has("worktrees/app/one") && !tree.has("archives")
+            assert tree.has("src/app/README.md")
+            assert tree.sh("git -C src/app worktree list | wc -l")?.trim() == "1"
+            assert tree.sh("git -C src/bystander worktree list | wc -l")?.trim() == "2"
+        }?
+    }
+}
+
+test "everything only the worktree holds is in the archive before it goes, whatever it is called" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                repo app; worktree app one; cd worktrees/app/one
+                for name in 'a b.txt' 'notes æ.md' '@backup.tar' '-rf' '*' "it's" '"q"'; do echo "$$name" > "./$$name"; done
+                tar -cf backup.tar README.md
+                mkdir -p 'dir å/sub'; echo x > 'dir å/sub/f'
+                echo secret > .env; mkdir node_modules; blob node_modules/m
+                """)?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            let archive = provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                assert outcome.removed == 1 && outcome.refusals.is_empty()
+                assert outcome.archives.len() == 1
+                outcome.archives[0].clone()
+            }
+            assert !tree.has("worktrees/app/one")
+            assert archive.starts_with(tree.at("archives/")) && archive.ends_with("Z.tar.gz")
+            let restored = tree.sh("""
+                mkdir restored; cd restored; tar -xzf '$archive'
+                for name in 'a b.txt' 'notes æ.md' '@backup.tar' '-rf' '*' "it's" '"q"'; do test "$$(cat "./$$name")" = "$$name"; done
+                cat .env 'dir å/sub/f'; test -s backup.tar; test ! -e node_modules; test ! -e README.md
+                """)?
+            assert restored == "secret\nx\n"
+        }?
+    }
+}
+
+test "a failed archive leaves the worktree whole" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; worktree app one; echo x > worktrees/app/one/notes; mkdir -m 555 archives; worktree app gone; rm -rf worktrees/app/gone")?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                assert outcome.removed == 0 && outcome.archives.is_empty()
+                let refusal = tree.only_refusal(outcome)
+                assert refusal.starts_with("worktrees/app/one: could not be archived to ") && refusal.ends_with("[untouched]")
+            }
+            assert tree.sh("cat worktrees/app/one/notes")? == "x\n"
+            // Not pruned either: the repository lost no worktree to this run.
+            assert tree.sh("git -C src/app worktree list | wc -l")?.trim() == "3"
+        }?
+    }
+}
+
+test "an archive that does not hold the files stops the removal, though tar succeeded" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; worktree app one; echo x > worktrees/app/one/notes; mkdir archives")?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            // The archive's name is known because the clock stands still. What `tar` reads back
+            // is an archive, and an empty one.
+            let destination = tree.at("archives/${archive_name(tree.at("worktrees/app/one"), std.time.Timestamp { ns: 0 })}")
+            let _ = tree.sh("ln -s /dev/null '$destination'")?
+            provide { std.sys.Clock.Fixed } {
+                provide { Mutator.Live(tree.at("archives")) } {
+                    let outcome = apply(move plan)?
+                    assert outcome.removed == 0
+                    assert tree.only_refusal(outcome) == "worktrees/app/one: could not be archived to $destination: archive is missing notes [untouched]"
+                }
+            }
+            assert tree.sh("cat worktrees/app/one/notes")? == "x\n"
+        }?
+    }
+}
+
+test "a file whose name tar cannot list back keeps its worktree" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; worktree app one; worktree app other; echo x > \"worktrees/app/one/two\nlines\"; echo x > 'worktrees/app/other/back\\slash'")?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                assert outcome.removed == 0 && outcome.refusals.len() == 2
+                for refusal in outcome.refusals { assert refusal.reason.contains(": archive is missing ") }
+            }
+            assert tree.has("worktrees/app/one/two\nlines") && tree.has("worktrees/app/other/back\\slash")
+        }?
+    }
+}
+
+test "a removal that fails after archiving still hands over the archive" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; worktree app one; echo x > worktrees/app/one/notes")?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            let _ = tree.sh("chmod 555 worktrees/app")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                let refusal = tree.only_refusal(outcome)
+                assert outcome.removed == 0
+                assert refusal.starts_with("worktrees/app/one: could not be removed: ") && refusal.ends_with("[partly removed, archived]")
+                assert tree.archived(outcome.archives[0])? == "notes\n"
+            }
+        }?
+    }
+}
+
+test "a worktree written into since the survey is refused, and what was confirmed behind it is still done" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                repo app; worktree app clean; worktree app untracked; worktree app edited; worktree app other
+                echo x > worktrees/app/untracked/first; echo x > worktrees/app/other/kept-safe
+                """)?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            assert plan.removals.len() == 4
+            // The last still means "archive, then delete", and still is not what was confirmed.
+            let _ = tree.sh("cd worktrees/app; echo x > clean/new; echo x >> edited/README.md; echo x > untracked/second")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                let reasons = [refusal.reason.clone() for refusal in outcome.refusals]
+                reasons.sort()
+                assert reasons == [
+                    "changed since the survey: was 1 untracked file(s), now 2 untracked file(s)",
+                    "changed since the survey: was clean, now 1 modified tracked file(s)",
+                    "changed since the survey: was clean, now 1 untracked file(s)",
+                ]
+                assert outcome.removed == 1 && outcome.archives.len() == 1
+                assert tree.archived(outcome.archives[0])? == "kept-safe\n"
+            }
+            assert tree.has("worktrees/app/clean/new") && tree.has("worktrees/app/edited/README.md") && tree.has("worktrees/app/untracked/second")
+            assert !tree.has("worktrees/app/other")
+        }?
+    }
+}
+
+test "a worktree with only regenerable output goes without an archive, and one with changes stays" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                repo app; worktree app built; worktree app dirty
+                mkdir worktrees/app/built/node_modules; blob worktrees/app/built/node_modules/m; echo x >> worktrees/app/dirty/README.md
+                """)?
+            let plan = tree.plan([.Worktrees], .Delete)?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                assert outcome.removed == 1 && outcome.archives.is_empty() && outcome.refusals.is_empty()
+            }
+            assert !tree.has("worktrees/app/built") && !tree.has("archives")
+            assert tree.sh("tail -1 worktrees/app/dirty/README.md")? == "x\n"
+        }?
+    }
+}
+
+test "a cache denied partway through is partly removed, and what it linked to is untouched" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; cache src/b 1d; blob precious; ln -s ../../../../precious src/a/.turbo/cache/link; ln -s ../../../../src/kept src/a/.turbo/cache/dir; mkdir src/kept; blob src/kept/f")?
+            let plan = tree.plan([.TurboCaches], .Delete)?
+            let _ = tree.sh("chmod 555 src/a/.turbo")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                let refusal = tree.only_refusal(outcome)
+                assert refusal.starts_with("src/a/.turbo/cache: could not be removed: ") && refusal.ends_with("[partly removed]")
+                assert outcome.removed == 1
+            }
+            assert !tree.has("src/a/.turbo/cache/1d") && !tree.has("src/b/.turbo/cache")
+            assert tree.has("precious") && tree.has("src/kept/f")
+        }?
+    }
+}
+
+test "a pruned cache loses exactly the entries that are stale when their turn comes" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 90d 60d 40d 1d; mkdir src/a/.turbo/cache/dir; blob src/a/.turbo/cache/dir/f; ago 90d src/a/.turbo/cache/dir; ln -s 1d src/a/.turbo/cache/old-link; ago 90d src/a/.turbo/cache/old-link")?
+            let plan = tree.plan([.TurboCaches], .PruneOlderThan(held(Cutoff.days_before(std.sys.Clock.wall(), 30))?))?
+            // Used again since the survey, and one that is new.
+            let _ = tree.sh("cd src/a/.turbo/cache; touch 40d; blob new")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                assert outcome.removed == 1 && outcome.refusals.is_empty()
+            }
+            assert tree.sh("ls src/a/.turbo/cache")? == "1d\n40d\nnew\n"
+        }?
+    }
+}
+
+test "a cache replaced by a symlink is not pruned through it" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 90d; mkdir elsewhere; blob elsewhere/f; ago 90d elsewhere/f")?
+            let plan = tree.plan([.TurboCaches], .PruneOlderThan(held(Cutoff.days_before(std.sys.Clock.wall(), 30))?))?
+            let _ = tree.sh("rm -r src/a/.turbo/cache; ln -s ../../../elsewhere src/a/.turbo/cache")?
+            provide { Mutator.Live(tree.at("archives")) } { let _ = apply(move plan)? }
+            assert tree.has("elsewhere/f")
+        }?
+    }
+}
+
+test "a Vitest directory that is not what was surveyed is refused and left as it is" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("""
+                for letter in A B C D E F G; do vitest "tmp/$$(printf "%021d" 0 | tr 0 $$letter)" 3H; done
+                mkdir elsewhere; blob elsewhere/f
+                """)?
+            let plan = tree.plan([.VitestTemp], .Delete)?
+            assert plan.removals.len() == 7
+            let _ = tree.sh("""
+                cd tmp
+                blob AAAAAAAAAAAAAAAAAAAAA/ssr/76543210abcdef0123456789abcdef0123456789
+                rm -r BBBBBBBBBBBBBBBBBBBBB; blob BBBBBBBBBBBBBBBBBBBBB
+                rm -r CCCCCCCCCCCCCCCCCCCCC; ln -s /nowhere CCCCCCCCCCCCCCCCCCCCC
+                rm -r DDDDDDDDDDDDDDDDDDDDD; ln -s ../elsewhere DDDDDDDDDDDDDDDDDDDDD
+                mv EEEEEEEEEEEEEEEEEEEEE/ssr moved; ln -s ../../moved EEEEEEEEEEEEEEEEEEEEE/ssr; ago 3H EEEEEEEEEEEEEEEEEEEEE
+                rm -r FFFFFFFFFFFFFFFFFFFFF
+                """)?
+            provide { Mutator.Live(tree.at("archives")) } {
+                let outcome = apply(move plan)?
+                // F's own run cleaned up, which is as good as removing it. G was still leaked.
+                assert outcome.removed == 2
+                let refused = ["${refusal.path[tree.root.len() + 5..][..1]}: ${refusal.reason.split(" (")[0]}" for refusal in outcome.refusals]
+                refused.sort()
+                assert refused == [
+                    "A: written to since the survey", "B: no longer a Vitest temp directory: not a directory", "C: no longer a Vitest temp directory: not a directory",
+                    "D: no longer a Vitest temp directory: not a directory", "E: no longer a Vitest temp directory: holds ssr, which is not a directory",
+                ]
+            }
+            assert tree.has("elsewhere/f") && tree.has("tmp/moved/0123456789abcdef0123456789abcdef01234567")
+            assert tree.sh("ls -d tmp/*A tmp/*B tmp/*C tmp/*D tmp/*E | wc -l")?.trim() == "5"
+            assert !tree.has("tmp/GGGGGGGGGGGGGGGGGGGGG")
+        }?
+    }
+}
+
+test "a turbo-only plan leaves worktrees and their registrations alone" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("repo app; cache src/app 1d; worktree app one")?
+            let plan = tree.plan([.TurboCaches], .Delete)?
+            provide { Mutator.Live(tree.at("archives")) } { assert apply(move plan)?.removed == 1 }
+            assert tree.has("worktrees/app/one/README.md") && !tree.has("src/app/.turbo/cache")
+            assert tree.sh("git -C src/app worktree list | wc -l")?.trim() == "2"
+        }?
+    }
+}
+
+test "an archive is named after the worktree's whole path and the instant" {
+    assert archive_name("/w/app/one", std.time.Timestamp { ns: 1_772_366_400_500_000_000 }) == "w_app_one-2026-03-01T12-00-00-500Z.tar.gz"
+}
+
+test "every file is accounted for in the listing, by its spelling or by being the same file" {
+    // The names as they are on this made-up disk: each letter names an inode.
+    let disk: Map<str, u64> = Map.new()
+    for (name, inode) in [("n\u{e5}", 1u64), ("na\u{30a}", 1), ("\u{f8}", 2), ("\u{f8}2", 2), ("plain", 3), ("alias", 3), ("d\u{e5}/", 4), ("da\u{30a}/", 4)] {
+        disk.insert(name.clone(), inode)
+    }
+    let cases: Vec<(Vec<str>, Vec<str>, Vec<str>)> = [
+        (["a", "b"], ["a", "b", "extra"], []),
+        (["a", "b"], ["a"], ["b"]),
+        (["a"], [], ["a"]),
+        (["n\u{e5}", "d\u{e5}/"], ["na\u{30a}", "da\u{30a}/"], []),
+        (["n\u{e5}"], ["\u{f8}"], ["n\u{e5}"]),
+        // One listed name answers for one file, and only where a spelling can differ.
+        (["\u{f8}", "\u{f8}2"], ["\u{f8}"], ["\u{f8}2"]),
+        (["plain"], ["alias"], ["plain"]),
+        (["gone\u{e5}"], ["gonea\u{30a}"], ["gone\u{e5}"]),
+    ]
+    for (files, listed, missing) in cases {
+        let found = missing_from_archive(files, listed) { name =>
+            try { .Some(FileIdentity { device: 1, inode: disk.get(name)? }) } catch { std.NotFound => .None }
+        }
+        assert found == missing
+    }
+}
+
+test "files under another spelling are looked up once each, not once per pair" {
+    let files = ["\u{e5}$at" for at in 0..50u64]
+    let listed = ["a\u{30a}$at" for at in 0..50u64]
+    let lookups: u64 = 0
+    let missing = missing_from_archive(files, listed) { name =>
+        lookups += 1
+        // Both spellings of a name end in the same digits.
+        let start = name.skip_bytes(0) { c => !std.text.is_ascii_digit(c) }
+        try { .Some(FileIdentity { device: 1, inode: std.num.parse_u64(name[start..])? }) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    }
+    assert missing.is_empty()
+    assert lookups == 100
+}

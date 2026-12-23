@@ -214,17 +214,20 @@ ensure_git_fuzzy() {
 install_local_tools() {
   local tool_dir="$DOTFILES/tools/reclaim-disk"
   local bin_dir="$HOME/.local/bin"
+  local staged="$bin_dir/.reclaim-disk.new"
 
-  if ! command -v bun >/dev/null 2>&1; then
-    echo "Skipping local tools: bun is not installed."
+  if ! command -v blood >/dev/null 2>&1; then
+    echo "Skipping local tools: blood is not installed."
     return
   fi
 
   log_step "Installing local tools"
-  (cd "$tool_dir" && bun install --frozen-lockfile)
-
   mkdir -p "$bin_dir"
-  link_file "$tool_dir/src/main.ts" "$bin_dir/reclaim-disk"
+
+  # Built beside the target and renamed over it, never written through it: machines set up
+  # before the tool was compiled have a symlink there that points into this repository.
+  (cd "$tool_dir" && blood pkg fetch && blood build --release -o "$staged")
+  mv -f "$staged" "$bin_dir/reclaim-disk"
 }
 
 install_vscode_extensions() {

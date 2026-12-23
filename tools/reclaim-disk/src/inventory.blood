@@ -1,0 +1,142 @@
+/// The live, read-only view of this machine.
+namespace reclaim_disk
+
+/// The volume that holds user data on macOS.
+priv const DATA_VOLUME: str = "/System/Volumes/Data"
+
+/// Scanner threads per measured directory. Several directories are measured at once, so a few
+/// each keep every core busy without fighting over the kernel's vnode locks.
+priv const THREADS_PER_MEASUREMENT: u64 = 2
+
+/// Reads the disk, and reports each match and each measurement to [[Progress]]. `own_temp_dir` is
+/// this process's `$TMPDIR`; it comes in from outside because `getenv` is not safe to call from
+/// the workers a survey runs on.
+pub layer Inventory.Live(move own_temp_dir: str): Inventory needs { Progress, std.sys.Fs, std.sys.Process, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    fn find(category: Category, roots: Vec<str>) -> Found fails { ScanFailed } { search(category, roots)? }
+    fn default_temp_roots() -> Vec<str> { machine_temp_roots(own_temp_dir) }
+    fn size_of(path: str) -> Kilobytes fails { ExaminationFailure } {
+        let size = Kilobytes.from_bytes(disk_usage(path)?)
+        Progress.measured(path)
+        size
+    }
+    fn size_of_stale_entries(cache: str, cutoff: Cutoff) -> Kilobytes fails { ExaminationFailure } {
+        let size = stale_disk_usage(cache, cutoff)?
+        Progress.measured(cache)
+        size
+    }
+    fn inspect_worktree(path: str) -> Inspection fails { ExaminationFailure } { read_worktree(path)? }
+    fn inspect_vitest_temp(path: str) -> VitestInspection fails { ExaminationFailure } {
+        try { read_vitest_temp(path)? } catch { failure => fail .NotRead(failure.render()) }
+    }
+    fn free_space() -> Kilobytes fails { FreeSpaceUnknown } { data_volume_free_space()? }
+}
+
+/// Where `os.tmpdir()` can have pointed for the runs that leaked: the per-user directory
+/// `getconf` names whatever `$TMPDIR` says, this process's own `$TMPDIR`, and the machine-wide
+/// one that agent harnesses hand their children.
+priv fn machine_temp_roots(own_temp_dir: str) -> Vec<str> needs { std.sys.Process } {
+    let roots: Vec<str> = []
+    if (try run_command("getconf", ["DARWIN_USER_TEMP_DIR"])) is .Ok(per_user) { roots.push(std.sys.decode_utf8_lossy(per_user).trim()) }
+    if !own_temp_dir.is_empty() { roots.push(own_temp_dir.clone()) }
+    roots.push("/private/tmp")
+    roots
+}
+
+/// The bytes of disk everything at `path` occupies, counting a hard-linked file once.
+///
+/// Anything that could not be read fails the measurement, because a total with a hole in it is a
+/// wrong total.
+priv fn disk_usage(path: str) -> u64 needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { ExaminationFailure } {
+    let options = bdu.ScanOpts { threads: THREADS_PER_MEASUREMENT, ..bdu.ScanOpts.default() }
+    match bdu.scan_summary_bytes(path, move options, bdu.ReportOpts.default()) {
+        .Ok(usage) => {
+            if usage.root_open_errno != 0 { fail .NotMeasured(du_complaint(path, usage.root_open_errno)) }
+            if usage.error_count > 0 {
+                let complaints = [du_complaint(d.path, d.code) for d in usage.diag_errors]
+                if complaints.is_empty() { complaints.push("${usage.error_count} entries could not be read") }
+                fail .NotMeasured(std.text.join(complaints, "\n"))
+            }
+            usage.root_dsize
+        }
+        .Err(code) => fail .NotMeasured(du_complaint(path, code)),
+    }
+}
+
+/// A measurement failure as `du` words it.
+priv fn du_complaint(path: str, code: i32) -> str { "du: $path: ${(std.os.Errno { code }).message()}" }
+
+/// The disk space the stale entries directly inside `cache` occupy, each rounded up as `du`
+/// rounds it.
+priv fn stale_disk_usage(cache: str, cutoff: Cutoff) -> Kilobytes needs { std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } fails { ExaminationFailure } {
+    let sizes: Vec<Kilobytes> = []
+    let entries = try { list_cache_entries(cache)? } catch { CacheUnreadable { cause } => fail .NotMeasured(cause) }
+    for entry in entries {
+        let found = try { stat_if_stale(entry, cutoff)? } catch { std.os.Errno { code } => fail .NotMeasured(du_complaint(entry, code)) }
+        let .Some(stat) = found else { continue }
+        let bytes = if std.sys.stat_meta(stat).kind is .Dir { disk_usage(entry)? } else { std.sys.stat_blocks(stat).to_u64() * 512 }
+        sizes.push(Kilobytes.from_bytes(bytes))
+    }
+    Kilobytes.sum(sizes)
+}
+
+/// Asks git what the directory at `path` is and what it holds.
+priv fn read_worktree(path: str) -> Inspection needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { ExaminationFailure } {
+    let physical = try { physical_path(path)? } catch {
+        error => fail .NotInspected(describe_os_error(error, "realpath", path)),
+    }
+    try {
+        // `--ignored=matching` is what lets the classification see an ignored `.env`.
+        let status = run_command("git", ["-C", path.clone(), "status", "--porcelain", "-z", "--ignored=matching"])?
+        let location = run_command("git", ["-C", path.clone(), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"])?
+        parse_inspection(physical, status, location)?
+    } catch {
+        CommandFailed { reason } => fail .NotInspected(reason),
+        failure => fail failure,
+    }
+}
+
+/// Turns git's answers about the directory at `physical` into the claim "a linked worktree of
+/// that repository", or refuses to.
+///
+/// The search finds candidates by depth, which is evidence of nothing. The evidence is here, and
+/// everything after this acts on the claim by deleting the directory.
+pub fn parse_inspection(physical: str, status: Vec<u8>, location: Vec<u8>) -> Inspection fails { ExaminationFailure } {
+    // Never a lossy decode: two names that differ only in a broken byte would become one, and
+    // the archive would be checked for a file it does not hold.
+    let (records, answers) = try { (std.text.from_utf8_slice(status)?, std.text.from_utf8_slice(location)?) } catch {
+        std.Malformed { .. } => fail .NotInspected("git reported a path that is not valid UTF-8"),
+    }
+    let answers = lines_of(answers)
+    if answers.len() < 3 { fail .NotInspected("git rev-parse did not report the work tree's location") }
+    let git_directory = answers[0]
+    let common_directory = answers[1].clone()
+    let top_level = answers[2]
+    // `git -C` searches upward, so a stray directory inside some repository would otherwise pass
+    // for a clean worktree of it.
+    if top_level != physical { fail .NotAWorktree("a directory inside the work tree at $top_level") }
+    // A linked worktree has a git directory of its own. Where the two are one, the commits live
+    // inside the directory, and a clean status says nothing about losing them.
+    if git_directory == common_directory { fail .NotAWorktree("a main checkout or standalone clone") }
+    // `<repo>/.git` belongs to a working tree one level up; a bare repository is itself the
+    // common directory, and its parent is somebody else's.
+    let repository = if base_name(common_directory) == ".git" { std.path.parent(common_directory) ?? common_directory.clone() } else { common_directory }
+    Inspection { repository, state: WorktreeState.classify(records.split("\0")) }
+}
+
+/// The space available on the data volume, from the fourth column of `df`.
+priv fn data_volume_free_space() -> Kilobytes needs { std.sys.Process } fails { FreeSpaceUnknown } {
+    let report = try { std.sys.decode_utf8_lossy(run_command("df", ["-k", DATA_VOLUME])?) } catch {
+        CommandFailed { reason } => fail FreeSpaceUnknown { volume: DATA_VOLUME, cause: reason },
+    }
+    let rows = lines_of(report)
+    let row = rows.get(1) ?? ""
+    let columns = row.split_whitespace()
+    try { Kilobytes { count: std.num.parse_u64(columns.get(3)?)? } } catch {
+        _ => fail FreeSpaceUnknown { volume: DATA_VOLUME, cause: "unreadable df output" },
+    }
+}
+
+/// The lines of a command's `output` that say something.
+pub fn lines_of(output: str) -> Vec<str> {
+    [line.clone() for line in output.split("\n") if !line.trim().is_empty()]
+}

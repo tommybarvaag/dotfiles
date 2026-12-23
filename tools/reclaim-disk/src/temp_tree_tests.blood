@@ -1,0 +1,130 @@
+/// A throwaway machine for the tests: source, worktree and temp roots in one temp directory, with
+/// real repositories, real worktrees and the live disk services over them.
+namespace reclaim_disk
+
+/// The machine itself.
+pub layer TestHost = { std.sys.Host, std.os.Libc, walk.DarwinBulkSys, std.tasks.PoolTasks }
+
+/// A directory holding `src`, `worktrees` and `tmp`, and `archives` once something is archived.
+pub struct Tree {
+    /// Its physical path.
+    pub root: str
+}
+
+/// The words fixture scripts are written in. `$HOME` is the tree, and no configuration outside
+/// it is read, so neither a script nor a `git` in one can touch the real home.
+priv const VOCABULARY: str = r#"
+set -eu
+export HOME="$1" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+cd "$HOME"
+# repo NAME: a repository at src/NAME with one commit.
+repo() {
+    git init -q "src/$1"
+    printf 'committed\n' > "src/$1/README.md"
+    printf 'node_modules\n.env\n.turbo\n' > "src/$1/.gitignore"
+    git -C "src/$1" add -A
+    git -C "src/$1" commit -qm initial
+}
+# worktree REPO NAME: a linked worktree at worktrees/REPO/NAME.
+worktree() {
+    mkdir -p "worktrees/$1"
+    git -C "src/$1" worktree add -q --detach "$HOME/worktrees/$1/$2"
+}
+# ago AGE PATH...: dates each path, as in `ago 90d x` or `ago 2H x`.
+ago() {
+    stamp=$(date "-v-$1" +%Y%m%d%H%M.%S)
+    shift
+    touch -h -t "$stamp" "$@"
+}
+# blob PATH: 8 KB that no filesystem compresses away.
+blob() { head -c 8192 /dev/urandom > "$1"; }
+# cache DIR AGE...: DIR/.turbo/cache holding one 8 KB entry per age, named after it.
+cache() {
+    into="$1/.turbo/cache"
+    mkdir -p "$into"
+    shift
+    for age in "$@"; do
+        blob "$into/$age"
+        ago "$age" "$into/$age"
+    done
+}
+# vitest PATH AGE: a project directory Vitest leaked, last written AGE ago.
+vitest() {
+    mkdir -p "$1/ssr"
+    blob "$1/ssr/0123456789abcdef0123456789abcdef01234567"
+    ago "$2" "$1/ssr" "$1"
+}
+"#
+
+/// Runs `body` over a fresh tree, then removes the tree, whatever permissions `body` left in it.
+pub fn with_tree(body: Tree -> () fails E) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, FixtureFailed, E } {
+    std.r#test.with_temp_dir("reclaim-disk") { path =>
+        let tree = Tree { root: std.sys.Fs.resolve(path)? }
+        let _ = tree.sh("mkdir src worktrees tmp")?
+        defer { let _: Option<str> = try tree.sh("chmod -R u+rwx .") }
+        body(tree)?
+    }?
+}
+
+/// A fixture script that failed, which is a broken test and not a finding.
+@derive(Show)
+pub struct FixtureFailed {
+    pub script: str
+    pub complaint: str
+}
+
+/// Runs `script` in the tree and answers what it printed.
+pub fn Tree.sh(tree: Tree, script: str) -> str needs { std.sys.Process } fails { std.sys.IoError, FixtureFailed } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", "$VOCABULARY\n$script", "sh", tree.root.clone()]
+    let output = std.sys.run_bytes(command, 0)?
+    if output.status != .Code(0) { fail FixtureFailed { script: script.clone(), complaint: std.sys.decode_utf8_lossy(output.stderr) } }
+    std.sys.decode_utf8_lossy(output.stdout)
+}
+
+/// `relative` as a path in the tree.
+pub fn Tree.at(tree: Tree, relative: str) -> str { "${tree.root}/$relative" }
+
+/// Whether anything is at `relative`, a dangling symlink included.
+pub fn Tree.has(tree: Tree, relative: str) -> bool needs { std.os.Libc } { (try std.os.lstat(tree.at(relative))) is .Ok(_) }
+
+/// Something a test needed that was not there.
+@derive(Copy, Show)
+pub struct Nothing {}
+
+/// What `value` holds, for a test that cannot go on without it.
+pub fn held<T: ?Discard>(move value: Option<T>) -> T fails { Nothing } {
+    match move value {
+        .Some(held) => held,
+        .None => fail Nothing {},
+    }
+}
+
+/// Surveys the tree's own roots for `categories`.
+pub fn Tree.plan(tree: Tree, categories: Vec<Category>, caches: CachePolicy) -> Plan needs { Inventory, std.sys.Clock, std.tasks.Tasks } fails { ScanFailed, Nothing } {
+    survey(tree.options(categories, caches)?)?
+}
+
+/// Options naming only the tree's own roots.
+pub fn Tree.options(tree: Tree, categories: Vec<Category>, caches: CachePolicy) -> SurveyOptions needs { std.sys.Clock } fails { Nothing } {
+    SurveyOptions {
+        categories: categories.clone(), source_roots: [tree.at("src")], worktree_root: tree.at("worktrees"), temp_roots: .Some([tree.at("tmp")]),
+        policy: Policy { caches, ..delete_policy(std.sys.Clock.wall())? },
+    }
+}
+
+/// The paths of `plan`'s removals below the tree, sorted.
+pub fn Tree.removing(tree: Tree, plan: Plan) -> Vec<str> {
+    let paths = [removal.path[tree.root.len() + 1..].clone() for removal in plan.removals]
+    paths.sort()
+    paths
+}
+
+/// The reason `path` was left unexamined, or an empty string when it was examined.
+pub fn Tree.unexamined_reason(tree: Tree, plan: Plan, path: str) -> str {
+    for directory in plan.unexamined {
+        if directory.path == tree.at(path) { return directory.reason.clone() }
+    }
+    ""
+}

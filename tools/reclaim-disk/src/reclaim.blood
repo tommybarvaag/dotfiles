@@ -1,0 +1,207 @@
+/// The reclaim operation: survey the machine and decide, then carry the decision out.
+///
+/// [[survey]] does not name [[Mutator]], so it cannot reach it. [[apply]] needs [[Mutator]]
+/// too, and decides nothing: it re-reads each target and can only refuse it.
+///
+/// A directory the survey may not list or cannot examine becomes a row. Any other error while it
+/// searches below a root, such as `EMFILE`, ends the run with [[ScanFailed]], before anything is
+/// deleted. One `apply` cannot remove becomes a [[Refusal]], because an archive's path reaches the
+/// user only in the [[Outcome]]: a run that stopped early would destroy files and lose the pointer
+/// to them.
+namespace reclaim_disk
+
+/// Where to look, and what this run decided before it looked.
+pub struct SurveyOptions {
+    /// The categories to search for, in the order they are reported.
+    pub categories: Vec<Category>
+    /// Roots searched for Turbo caches. They may overlap.
+    pub source_roots: Vec<str>
+    pub worktree_root: str
+    /// Roots searched for Vitest directories, or the machine's own temp directories.
+    pub temp_roots: Option<Vec<str>>
+    pub policy: Policy
+}
+
+/// Finds what there is to reclaim and decides what to do with it, changing nothing.
+pub fn survey(options: SurveyOptions) -> Plan needs { Inventory, std.tasks.Tasks } fails { ScanFailed } {
+    let findings: Vec<Finding> = []
+    for category in options.categories {
+        let found = match category {
+            .TurboCaches => Inventory.find(category, options.source_roots)?,
+            .Worktrees => Inventory.find(category, [options.worktree_root.clone()])?,
+            .VitestTemp => match options.temp_roots {
+                .Some(roots) => Inventory.find(category, roots)?,
+                .None => Inventory.find(category, Inventory.default_temp_roots())?,
+            },
+        }
+        findings.append_move(examine_all(category, found.matches, options.policy.caches))
+        for directory in move found.skipped {
+            findings.push(.Unexamined(move directory))
+        }
+    }
+    Plan.make(move findings, options.policy)
+}
+
+/// Examines each of `paths`, several at once, and answers in their order.
+priv fn examine_all(category: Category, paths: Vec<str>, caches: CachePolicy) -> Vec<Finding> needs { Inventory, std.tasks.Tasks } {
+    let findings: Vec<Finding> = []
+    scope(max_concurrency = 8) {
+        let tasks = [fork { examine_or_report(category, path, caches) } for path in paths]
+        for task in move tasks {
+            if move std.tasks.Task.join_ok(move task) is .Some(finding) { findings.push(finding) }
+        }
+    }
+    findings
+}
+
+/// What there is to say about `path`, a failure to examine it included.
+priv fn examine_or_report(category: Category, path: str, caches: CachePolicy) -> Option<Finding> needs { Inventory } {
+    match move (try examine(category, path, caches)) {
+        .Ok(.Some(target)) => .Some(.Examined(target)),
+        .Ok(.None) => .None,
+        .Err(failure) => .Some(.Unexamined(Unexamined { path: path.clone(), reason: failure.reason() })),
+    }
+}
+
+/// Measures and classifies the `category` match at `path`.
+///
+/// A Vitest candidate that is not Vitest's, or is gone, is `None` and gets no row: it matched on
+/// its name alone, and a temp root is full of other people's directories.
+priv fn examine(category: Category, path: str, caches: CachePolicy) -> Option<Target> needs { Inventory } fails { ExaminationFailure } {
+    match category {
+        .TurboCaches => {
+            // Measured by the policy that will remove it, so the size is of what goes.
+            let size = match caches {
+                .Delete => Inventory.size_of(path)?,
+                .PruneOlderThan(cutoff) => Inventory.size_of_stale_entries(path, cutoff)?,
+            }
+            .Some(Target { path: path.clone(), size, kind: .TurboCache })
+        }
+        .Worktrees => {
+            let size = Inventory.size_of(path)?
+            .Some(Target { path: path.clone(), size, kind: .Worktree(Inventory.inspect_worktree(path)?) })
+        }
+        .VitestTemp => match Inventory.inspect_vitest_temp(path)? {
+            .Recognised(last_written) => .Some(Target { path: path.clone(), size: Inventory.size_of(path)?, kind: .VitestTemp(last_written) }),
+            .Unrecognised(_) | .Absent => .None,
+        },
+    }
+}
+
+/// How much of a refused target is still on disk.
+pub enum Remains {
+    /// All of it: whatever went wrong did so before anything was touched.
+    Untouched
+    /// An unknown part. `archive` holds files the removal may already have destroyed.
+    PartiallyRemoved { archive: Option<str> }
+}
+
+/// Something the run did not carry out.
+pub struct Refusal {
+    /// The target, or the repository whose registrations were to be pruned.
+    pub path: str
+    pub reason: str
+    pub remains: Remains
+}
+
+/// What a run did.
+pub struct Outcome {
+    /// Every archive written, in order, those of refused targets included.
+    pub archives: Vec<str>
+    /// How many targets are gone, whether this run removed them or found them already gone.
+    pub removed: u64
+    pub refusals: Vec<Refusal>
+    /// The space the volume gained, or `None` when it could not be read afterwards.
+    pub freed: Option<Kilobytes>
+}
+
+/// Carries out `plan`, one removal at a time.
+///
+/// One refusal does not stop the ones after it: the whole plan was confirmed.
+pub fn apply(move plan: Plan) -> Outcome needs { Inventory, Mutator } fails { FreeSpaceUnknown } {
+    // Read before anything is touched, so failing here loses nothing.
+    let before = Inventory.free_space()?
+    let done: Vec<Removal> = []
+    let archives: Vec<str> = []
+    let refusals: Vec<Refusal> = []
+    for removal in move plan.removals {
+        match move (try carry_out(removal)) {
+            .Ok(archive) => {
+                if archive is .Some(path) { archives.push(path.clone()) }
+                done.push(move removal)
+            }
+            .Err(refusal) => {
+                if refusal.remains is .PartiallyRemoved(.Some(path)) { archives.push(path.clone()) }
+                refusals.push(move refusal)
+            }
+        }
+    }
+    // From the worktrees that actually went, so only repositories the report named are touched.
+    for repository in owning_repositories(done) {
+        try { Mutator.prune_worktrees(repository)? } catch {
+            PruneFailed { cause } => refusals.push(untouched(repository, "registrations could not be pruned: $cause")),
+        }
+    }
+    let freed: Option<Kilobytes> = try { .Some(Inventory.free_space()?.growth(before)) } catch { FreeSpaceUnknown { .. } => .None }
+    Outcome { archives: move archives, removed: done.len(), refusals: move refusals, freed }
+}
+
+/// A refusal met before anything was touched.
+priv fn untouched(path: str, reason: str) -> Refusal { Refusal { path: path.clone(), reason: reason.clone(), remains: .Untouched } }
+
+/// Re-reads one target and removes it if it is still what the survey found. Answers the archive
+/// it wrote, if any.
+///
+/// The re-check closes the window the prompt opens: agents write into these directories, and a
+/// worktree that was clean in the report may hold hours of work by the time `y` is pressed.
+priv fn carry_out(removal: Removal) -> Option<str> needs { Inventory, Mutator } fails { Refusal } {
+    let path = removal.path
+    match removal.action {
+        // Nothing a cache gained since the survey is worth keeping.
+        .Cache(policy) => {
+            try {
+                match policy {
+                    .Delete => Mutator.remove(path)?,
+                    .PruneOlderThan(cutoff) => Mutator.remove_stale_entries(path, cutoff)?,
+                }
+            } catch { RemoveFailed { cause } => fail partially_removed(path, cause, .None) }
+            .None
+        }
+        .Worktree { inspection, archive } => {
+            let now = try { Inventory.inspect_worktree(path)?.state } catch { failure => fail untouched(path, failure.reason()) }
+            // The state itself and not what it leads to: one more untracked file still means
+            // "archive, then delete", but it is not on the list to archive.
+            if now != inspection.state {
+                fail untouched(path, "changed since the survey: was ${inspection.state.describe()}, now ${now.describe()}")
+            }
+            let archived: Option<str> = .None
+            if archive is .Some(files) {
+                archived = try { .Some(Mutator.archive(path, files)?) } catch {
+                    ArchiveFailed { destination, cause } => fail untouched(path, "could not be archived to $destination: $cause"),
+                }
+            }
+            try { Mutator.remove(path)? } catch { RemoveFailed { cause } => fail partially_removed(path, cause, archived) }
+            archived
+        }
+        .VitestTemp(last_written) => {
+            let now = try { Inventory.inspect_vitest_temp(path)? } catch { failure => fail untouched(path, failure.reason()) }
+            match now {
+                // Its run finished and cleaned up. Whatever appears here next is not what was
+                // surveyed, so nothing is removed.
+                .Absent => return .None,
+                .Unrecognised(reason) => fail untouched(path, "no longer a Vitest temp directory: $reason"),
+                // Equal and not merely old enough: any write since is a run still going.
+                .Recognised(now) => if now != last_written {
+                    fail untouched(path, "written to since the survey (last written ${iso_millis(last_written)}, now ${iso_millis(now)}); a Vitest run is still using it")
+                },
+            }
+            try { Mutator.remove(path)? } catch { RemoveFailed { cause } => fail partially_removed(path, cause, .None) }
+            .None
+        }
+    }
+}
+
+/// A refusal met during the removal itself, carrying the archive written before it.
+priv fn partially_removed(path: str, cause: str, archive: Option<str>) -> Refusal {
+    Refusal { path: path.clone(), reason: "could not be removed: $cause", remains: .PartiallyRemoved(archive.clone()) }
+}

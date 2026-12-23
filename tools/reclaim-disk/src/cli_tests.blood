@@ -1,0 +1,170 @@
+/// The command line from arguments to exit code, over a real disk and a captured terminal.
+namespace reclaim_disk
+
+/// A terminal that accepts raw mode, for a test whose keys come from `Stdio.Capture`.
+priv layer FakeTerminal: std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "winsize") }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { std.sys.TtyMode { words: [0; 9] } }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } { () }
+}
+
+/// 2026-03-01T12:00:00Z.
+priv const STARTED: std.time.Timestamp = std.time.Timestamp { ns: 1_772_366_400_000_000_000 }
+
+priv fn parsed(args: Vec<str>) -> Request fails { cli.Usage } { Request.parse(args, STARTED, "/home/me")? }
+
+/// The exit code and text a rejected or informational command line leads to.
+priv fn usage_of(args: Vec<str>) -> (bool, str) {
+    try { let _ = parsed(args)?; (false, "accepted") } catch { usage => (!(usage.kind is .Help | .Version), usage.message.clone()) }
+}
+
+/// Runs `args` over the tree's own roots.
+priv fn Tree.run(tree: Tree, args: Vec<str>) -> u8 needs { Inventory, Mutator, Progress, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.tasks.Tasks } fails { cli.Usage, std.sys.IoError } {
+    let all: Vec<str> = ["--source-root", tree.at("src"), "--worktree-root", tree.at("worktrees"), "--temp-root", tree.at("tmp")]
+    for arg in args { all.push(arg.clone()) }
+    run(Request.parse(all, std.sys.Clock.wall(), "/nowhere")?)?
+}
+
+test "with no flags the run only reports, on every category and the default roots" {
+    let request = parsed([])?
+    assert request.run == .DryRun && !request.assume_yes
+    assert request.survey.categories == [.TurboCaches, .Worktrees, .VitestTemp]
+    assert request.survey.source_roots == ["/home/me/src", "/home/me/.t3"]
+    assert request.survey.worktree_root == "/home/me/.grok/worktrees"
+    assert request.survey.temp_roots.is_none()
+    assert request.survey.policy.caches == .Delete
+    assert request.survey.policy.vitest_stale_before.render() == "2026-03-01 11:00:00 +0000"
+}
+
+test "every flag reaches the request" {
+    let request = parsed(["--apply", "-y", "--age", "30", "--only", "vitest", "--source-root", "/a", "--source-root=/b", "--worktree-root", "/w", "--temp-root", "/t", "--temp-root", "/u", "--temp-age", "6"])?
+    assert request.run == .Apply && request.assume_yes
+    assert request.survey.categories == [.VitestTemp]
+    assert request.survey.source_roots == ["/a", "/b"]
+    assert request.survey.worktree_root == "/w"
+    assert request.survey.temp_roots == .Some(["/t", "/u"])
+    assert request.survey.policy.caches is .PruneOlderThan(cutoff) && cutoff.render() == "2026-01-30 12:00:00 +0000"
+    assert request.survey.policy.vitest_stale_before.render() == "2026-03-01 06:00:00 +0000"
+    assert parsed(["--only", "turbo"])?.survey.categories == [.TurboCaches]
+    assert parsed(["--only", "worktrees"])?.survey.categories == [.Worktrees]
+}
+
+test "an age out of bounds is refused, naming the bounds" {
+    for age in ["0", "3651"] {
+        assert usage_of(["--age", age.clone()]) == (true, "error: --age must be a whole number of days between 1 and 3650, but was $age.")
+    }
+    for age in ["0", "87601"] {
+        assert usage_of(["--temp-age", age.clone()]) == (true, "error: --temp-age must be a whole number of hours between 1 and 87600, but was $age.")
+    }
+    assert parsed(["--age", "3650", "--temp-age", "87600"])?.run == .DryRun
+}
+
+test "anything else that does not parse is refused" {
+    let cases: Vec<Vec<str>> = [
+        ["--age", "-1"], ["--age", "1.5"], ["--age", ""], ["--age"], ["--age", "1", "--age", "2"], ["--temp-age", "x"],
+        ["--only", "caches"], ["--aply"], ["stray"], ["--apply=maybe"],
+    ]
+    for args in cases {
+        assert usage_of(args).0
+    }
+}
+
+test "help and the version are answers and not mistakes" {
+    assert usage_of(["--version"]) == (false, "reclaim-disk v1.0.0\n")
+    let (refused, help) = usage_of(["--help"])
+    assert !refused
+    for flag in ["--apply", "--yes", "--age", "--only", "--source-root", "--worktree-root", "--temp-root", "--temp-age"] {
+        assert help.contains(flag)
+    }
+}
+
+test "a dry run reports, exits zero and deletes nothing, and an absent root is no failure" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; rmdir worktrees")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                provide { std.sys.Stdio.Capture } {
+                    assert tree.run([])? == 0
+                    let report = std.sys.Stdio.Capture.stdout_text()?
+                    assert report.starts_with("=== reclaim-disk [DRY RUN] ===\n") && report.contains(tree.at("src/a/.turbo/cache"))
+                    assert std.sys.Stdio.Capture.stderr_text()? == ""
+                }
+            }
+            assert tree.has("src/a/.turbo/cache/1d")
+        }?
+    }
+}
+
+test "an unreadable root ends the run with one line on standard error" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; chmod 0 worktrees")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                provide { std.sys.Stdio.Capture } {
+                    assert tree.run(["--apply", "--yes"])? == 1
+                    assert std.sys.Stdio.Capture.stdout_text()? == ""
+                    let complaint = std.sys.Stdio.Capture.stderr_text()?
+                    assert complaint.starts_with("error: could not scan ${tree.at("worktrees")} looking for agent worktrees: EACCES")
+                    assert complaint.split("\n").len() == 2
+                }
+            }
+            assert tree.has("src/a/.turbo/cache/1d")
+        }?
+    }
+}
+
+test "without a terminal or --yes an apply refuses, and fails unless there was nothing to do" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                provide { std.sys.Stdio.Capture } {
+                    assert tree.run(["--apply"])? == 1
+                    assert std.sys.Stdio.Capture.stderr_text()? == "error: refusing to delete without confirmation; re-run with --yes\n"
+                    assert tree.run(["--apply", "--only", "worktrees"])? == 0
+                }
+            }
+            assert tree.has("src/a/.turbo/cache/1d")
+        }?
+    }
+}
+
+test "only a yes at the prompt deletes, and declining is not a failure" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                // An empty answer is the end of input.
+                for key in ["n", "\r", "\u{3}", "", "y"] {
+                    assert tree.has("src/a/.turbo/cache/1d")
+                    provide { std.sys.Stdio.Capture, FakeTerminal } {
+                        std.sys.Stdio.Capture.set_tty(true)
+                        std.sys.Stdio.Capture.feed_text(key)
+                        assert tree.run(["--apply"])? == 0
+                        let shown = std.sys.Stdio.Capture.stdout_text()?
+                        assert shown.contains("Delete 1 target(s), freeing 8 KB?")
+                        assert shown.contains("Aborted. Nothing was deleted.\n") == (key != "y")
+                        assert shown.contains("removed 1 target(s)\n") == (key == "y")
+                    }
+                }
+            }
+            assert !tree.has("src/a/.turbo/cache")
+        }?
+    }
+}
+
+test "a half-removed target is reported as one, and fails the run" {
+    provide { TestHost, Progress.Line(.None), Inventory.Live("") } {
+        with_tree { tree =>
+            let _ = tree.sh("cache src/a 1d; cache src/b 1d; chmod 555 src/a/.turbo")?
+            provide { Mutator.Live(tree.at("archives")) } {
+                provide { std.sys.Stdio.Capture } {
+                    assert tree.run(["--apply", "--yes"])? == 1
+                    let report = std.sys.Stdio.Capture.stdout_text()?
+                    assert report.contains("\npartially removed: ${tree.at("src/a/.turbo/cache")} (could not be removed: ")
+                    assert report.contains("\nremoved 1 target(s)\n") && !report.contains("refused:")
+                }
+            }
+        }?
+    }
+}

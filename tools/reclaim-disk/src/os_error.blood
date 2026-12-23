@@ -1,0 +1,20 @@
+/// Wording for failed filesystem calls.
+namespace reclaim_disk
+
+/// A failed filesystem call in one line: `EACCES: permission denied, scandir '/x'`.
+pub fn describe_os_error(error: std.os.Errno, operation: str, path: str) -> str {
+    let meaning = std.text.ascii_lower_str(error.message())
+    // `name` is empty for a code `std` does not know.
+    let prefix = if error.name().is_empty() { "" } else { "${error.name()}: " }
+    "$prefix$meaning, $operation '$path'"
+}
+
+/// Whether `error` says there is no directory at the path.
+pub fn is_absent(error: std.os.Errno) -> bool {
+    error.code == std.os.ENOENT || error.code == std.os.ENOTDIR
+}
+
+/// Whether `error` says the path is there and this process may not read it.
+pub fn is_denied(error: std.os.Errno) -> bool {
+    error.code == std.os.EACCES || error.code == std.os.EPERM
+}

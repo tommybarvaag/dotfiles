@@ -1,0 +1,23 @@
+namespace reclaim_disk
+
+test "a size prints in the largest unit that keeps it at one or more" {
+    let cases: Vec<(u64, str)> = [
+        (0, "0 KB"), (512, "512 KB"), (1023, "1023 KB"), (1024, "1.0 MB"), (1536, "1.5 MB"),
+        (1_048_575, "1024.0 MB"), (1_048_576, "1.0 GB"), (12_582_912, "12.0 GB"), (249_561_088, "238.0 GB"),
+    ]
+    for (count, printed) in cases {
+        assert (Kilobytes { count }).render() == printed
+    }
+}
+
+test "disk usage in bytes rounds up to whole kilobytes" {
+    let cases: Vec<(u64, u64)> = [(0, 0), (1, 1), (512, 1), (1024, 1), (1025, 2), (4096, 4)]
+    for (bytes, count) in cases {
+        assert Kilobytes.from_bytes(bytes) == Kilobytes { count }
+    }
+}
+
+test "free space that shrank during a run counts as nothing freed" {
+    assert (Kilobytes { count: 30 }).growth(Kilobytes { count: 10 }) == Kilobytes { count: 20 }
+    assert (Kilobytes { count: 10 }).growth(Kilobytes { count: 30 }) == Kilobytes { count: 0 }
+}

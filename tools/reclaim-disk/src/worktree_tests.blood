@@ -1,0 +1,43 @@
+namespace reclaim_disk
+
+/// `items` as paths, for a test that knows it named some.
+pub fn some_paths(move items: Vec<str>) -> Paths fails { Nothing } { held(Paths.from_vec(move items))? }
+
+test "a status with no records is clean" {
+    assert WorktreeState.classify([]) == .Clean
+    assert WorktreeState.classify([""]) == .Clean
+}
+
+test "each kind of record leads to its state, and a tracked change outranks the rest" {
+    assert WorktreeState.classify(["?? notes \u{e6}.md", "?? dir/", ""]) == .Untracked { files: some_paths(["notes \u{e6}.md", "dir/"])?, ignored: [] }
+    assert WorktreeState.classify(["!! .env", "!! node_modules/"]) == .IgnoredOnly(some_paths([".env", "node_modules/"])?)
+    assert WorktreeState.classify(["!! .env", "?? a", "?? b"]) == .Untracked { files: some_paths(["a", "b"])?, ignored: [".env"] }
+    for record in [" M a", "M  a", "D  a", " D a", "A  a", "UU a", "T  a"] {
+        assert WorktreeState.classify(["?? b", record.clone(), "!! .env"]) == .TrackedDirty(some_paths([record.clone()])?)
+    }
+}
+
+test "the origin of a rename or a copy is not a record of its own" {
+    for record in ["R  new", " R new", "C  new", "RM new"] {
+        assert WorktreeState.classify([record.clone(), "?? old", "?? b"]) == .TrackedDirty(some_paths([record.clone()])?)
+        assert WorktreeState.classify([record.clone(), " M old", " M b"]) == .TrackedDirty(some_paths([record.clone(), " M b"])?)
+    }
+}
+
+test "one more file makes another state, though it leads to the same removal" {
+    assert WorktreeState.classify(["?? a"]) != WorktreeState.classify(["?? a", "?? b"])
+    assert WorktreeState.classify(["?? a"]) != WorktreeState.classify(["?? a", "!! .env"])
+}
+
+test "a state is described with every count that matters to it" {
+    let cases: Vec<(Vec<str>, str)> = [
+        ([], "clean"),
+        (["!! .env"], "1 ignored path(s)"),
+        (["?? a", "?? b"], "2 untracked file(s)"),
+        (["?? a", "!! .env", "!! dist/"], "1 untracked file(s), 2 ignored path(s)"),
+        ([" M a", "?? b"], "1 modified tracked file(s)"),
+    ]
+    for (records, phrase) in cases {
+        assert WorktreeState.classify(records).describe() == phrase
+    }
+}

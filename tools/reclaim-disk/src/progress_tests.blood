@@ -1,0 +1,41 @@
+namespace reclaim_disk
+
+priv const CLEAR: str = "\r\u{1b}[2K"
+
+/// A search, a measurement and another search.
+priv fn scan_something() needs { Progress } {
+    Progress.scanning(.TurboCaches, ["/src", "/other"])
+    Progress.found("/src/\u{e6}/.turbo/cache")
+    Progress.found("/src/b/.turbo/cache")
+    Progress.measured("/src/b/.turbo/cache")
+    Progress.scanning(.Worktrees, ["/w"])
+    Progress.done()
+}
+
+test "nothing at all is written when standard output is not a terminal" {
+    provide { std.sys.Stdio.Capture } {
+        provide { Progress.Line(.None) } { scan_something() }
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "every event repaints one line, and the last one leaves it empty" {
+    provide { std.sys.Stdio.Capture } {
+        provide { Progress.Line(.Some(200)) } { scan_something() }
+        assert std.sys.Stdio.Capture.stdout_text()? == std.text.join([
+            "", "  build caches: 0 found  /src, /other", "  build caches: 1 found  /src/\u{e6}/.turbo/cache", "  build caches: 2 found  /src/b/.turbo/cache",
+            "  build caches: 2 found, 1 measured  /src/b/.turbo/cache", "  agent worktrees: 0 found  /w", "",
+        ], CLEAR)
+    }
+}
+
+test "no frame reaches the terminal's last column" {
+    for columns in [0u64, 1, 2, 32, 34] {
+        provide { std.sys.Stdio.Capture } {
+            provide { Progress.Line(.Some(columns)) } { scan_something() }
+            for frame in std.sys.Stdio.Capture.stdout_text()?.split(CLEAR) {
+                assert frame.is_empty() || std.text.char_count(frame) < columns
+            }
+        }
+    }
+}
